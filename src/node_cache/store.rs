@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc, time::SystemTime};
 use anyhow::{Context, Result};
 use moka::{future::Cache, notification::RemovalCause, policy::EvictionPolicy};
 
-const STAGING: &str = "staging";
+pub(super) const STAGING: &str = "staging";
 pub(super) const PARKED: &str = "actors";
 
 pub(super) struct DiskStore {

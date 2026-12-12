@@ -132,15 +132,19 @@ pub(crate) async fn serve_guest_slot(
     Ok(GuestSlotKeys(keys))
 }
 
-/// Restores databases into directories laid out as a guest slot's root, each parked at the head
-/// it was restored at, so a slot disk built from one reopens it without a restore.
-pub(crate) struct ParkedRestores(restores::Restores);
+/// Restores databases on the node into a guest slot's layout, or into a plain directory. Each
+/// restore stages beside its target, so the target may be its own filesystem.
+pub(crate) struct ParkedRestores {
+    control_plane_url: Option<String>,
+}
 
 impl ParkedRestores {
-    pub(crate) fn new(staging: PathBuf, control_plane_url: Option<String>) -> Self {
-        Self(restores::Restores::new(None, staging, control_plane_url))
+    pub(crate) fn new(control_plane_url: Option<String>) -> Self {
+        Self { control_plane_url }
     }
 
+    /// Parks `actor`'s database at `head` under `root`, the root of a slot disk, so the guest's
+    /// cache reopens it without a restore.
     pub(crate) async fn park_under(
         &self,
         root: &std::path::Path,
@@ -148,16 +152,15 @@ impl ParkedRestores {
         storage: SlotStorage,
         head: crate::storage::SnapshotRef,
     ) -> Result<SlotRestored> {
-        let parked = root
-            .join(GUEST_CACHE)
-            .join(store::PARKED)
-            .join(actor_digest(actor));
+        let cache = root.join(GUEST_CACHE);
+        let parked = cache.join(store::PARKED).join(actor_digest(actor));
         let request = SlotRestore {
             storage,
             head: head.clone(),
             head_bytes: None,
         };
-        let (_, restored) = self.restore_into(&parked, actor, request).await?;
+        let staging = cache.join(store::STAGING);
+        let (_, restored) = self.restore(&parked, staging, actor, request).await?;
         slots::record_parked(&parked, actor, head, restored.txid).await?;
         Ok(restored)
     }
@@ -169,10 +172,22 @@ impl ParkedRestores {
         actor: &crate::actor::ActorKey,
         request: SlotRestore,
     ) -> Result<(PathBuf, SlotRestored)> {
+        let staging = directory.join(store::STAGING);
+        self.restore(directory, staging, actor, request).await
+    }
+
+    async fn restore(
+        &self,
+        directory: &std::path::Path,
+        staging: PathBuf,
+        actor: &crate::actor::ActorKey,
+        request: SlotRestore,
+    ) -> Result<(PathBuf, SlotRestored)> {
         let database = directory.join(slots::DATABASE);
         tokio::fs::create_dir_all(&database).await?;
+        let restores = restores::Restores::new(None, staging, self.control_plane_url.clone());
         let slot = directory.to_string_lossy();
-        let restored = self.0.restore(actor, &slot, directory, request).await?;
+        let restored = restores.restore(actor, &slot, directory, request).await?;
         Ok((database.join(slots::DATABASE_FILE), restored))
     }
 }

@@ -677,7 +677,8 @@ impl Vms {
 
     /// Parking takes the slot by its usual name, so the restored disk takes it once attached.
     async fn swap_in_restored(&self, jail: &Jail, name: &str, source: RestoreSource) -> Result<()> {
-        let disk = self.node_restores.disk(name, source).await?;
+        let blank = self.disks.take().await?;
+        let disk = self.node_restores.disk(name, source, blank).await?;
         jail.adopt(&disk.image(), RESTORED_SLOT).await?;
         let drive = json!({"drive_id": "slot", "path_on_host": RESTORED_SLOT});
         jail.api("PATCH", "/drives/slot", drive).await?;

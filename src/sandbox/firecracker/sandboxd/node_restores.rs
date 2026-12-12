@@ -1,18 +1,19 @@
 //! An assigned VM whose actor has no parked disk here resumes with its slot unmounted. sandboxd
-//! restores the actor at its claimed head into a new slot disk, parked as the guest's cache keeps
-//! it, and swaps that disk in before the guest mounts it; the host reopens it like any parked
+//! mounts a blank slot disk, restores the actor at its claimed head into it, parked as the guest's
+//! cache keeps it, and swaps that disk in before the guest mounts it; the host reopens it like any parked
 //! database. The restore's downloads use the node's memory, never the VM's. A busy session's
 //! host asks for bases the same way, so a long session leaves little for its next restore.
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use tokio::process::Command;
 
-use super::{bases::ParkedBases, disks::format_slot_from};
+use super::bases::ParkedBases;
 use crate::{
     actor::ActorKey,
     bucket::access::{BucketLocation, HostStorageConfig},
@@ -24,11 +25,14 @@ use crate::{
 /// Well within the claim's lease, which the host renews only once it activates; a slower restore
 /// gives way to the host's own.
 const DEADLINE: Duration = Duration::from_secs(40);
+const CONCURRENT_RESTORES: usize = 4;
+const CONCURRENT_BASES: usize = 2;
 
 pub(super) struct NodeRestores {
     restores: ParkedRestores,
-    /// Their own restore budget, so bases never hold up a wake.
-    bases: ParkedRestores,
+    wakes: tokio::sync::Semaphore,
+    /// Their own budget, so bases never hold up a wake.
+    bases: tokio::sync::Semaphore,
     directory: PathBuf,
 }
 
@@ -76,11 +80,9 @@ impl RestoreSource {
 impl NodeRestores {
     pub fn new(directory: PathBuf, control_plane_url: String) -> Self {
         Self {
-            restores: ParkedRestores::new(
-                directory.join("staging"),
-                Some(control_plane_url.clone()),
-            ),
-            bases: ParkedRestores::new(directory.join("base-staging"), Some(control_plane_url)),
+            restores: ParkedRestores::new(Some(control_plane_url)),
+            wakes: tokio::sync::Semaphore::new(CONCURRENT_RESTORES),
+            bases: tokio::sync::Semaphore::new(CONCURRENT_BASES),
             directory,
         }
     }
@@ -93,21 +95,22 @@ impl NodeRestores {
         Ok(())
     }
 
-    pub async fn disk(&self, name: &str, source: RestoreSource) -> Result<Work> {
+    /// `blank`, a blank slot disk, holding the actor parked at its head.
+    pub async fn disk(&self, name: &str, source: RestoreSource, blank: PathBuf) -> Result<Work> {
         let started = Instant::now();
+        let _permit = self.wakes.acquire().await?;
         let disk = self.work().await?;
-        let tree = disk.path().join("tree");
-        let restore = self
-            .restores
-            .park_under(&tree, &source.actor, source.storage, source.head);
-        let restored = tokio::time::timeout(DEADLINE, restore)
-            .await
-            .context("node restore ran out of time")??;
-        let restored_ms = elapsed_ms(started);
-        format_slot_from(&disk.image(), &tree).await?;
+        tokio::fs::rename(&blank, disk.image()).await?;
+        let mounted = LoopMount::mount(&disk.image(), &disk.path().join("root")).await?;
+        let restore =
+            self.restores
+                .park_under(&mounted.point, &source.actor, source.storage, source.head);
+        let restored = tokio::time::timeout(DEADLINE, restore).await;
+        mounted.unmount().await?;
+        let restored = restored.context("node restore ran out of time")??;
         tracing::info!(event = "firecracker_node_restored", vm = %name,
             txid = restored.txid, source = %restored.source, base_bytes = restored.base_bytes,
-            restore_ms = restored_ms, image_ms = elapsed_ms(started) - restored_ms);
+            duration_ms = elapsed_ms(started));
         Ok(disk)
     }
 
@@ -125,9 +128,13 @@ impl NodeRestores {
             crate::storage_paths::actor_from_snapshot(&head.object)? == *actor,
             "the base request names another actor"
         );
+        let _permit = self.bases.acquire().await?;
         let started = Instant::now();
         let work = self.work().await?;
-        let (file, restored) = self.bases.restore_into(work.path(), actor, request).await?;
+        let (file, restored) = self
+            .restores
+            .restore_into(work.path(), actor, request)
+            .await?;
         let restore_ms = elapsed_ms(started);
         uploads.upload_restored(&file, &head, restored.txid).await;
         tracing::info!(event = "firecracker_node_base_built", state_version = head.state_version,
@@ -163,4 +170,53 @@ impl Drop for Work {
 
 fn elapsed_ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
+}
+
+/// A disk image mounted through a loop device that bypasses the node's page cache, so writes
+/// through it run at the disk's own speed.
+struct LoopMount {
+    device: String,
+    point: PathBuf,
+}
+
+impl LoopMount {
+    async fn mount(image: &Path, point: &Path) -> Result<Self> {
+        tokio::fs::create_dir_all(point).await?;
+        let mut attach = Command::new("losetup");
+        attach
+            .args(["--find", "--show", "--direct-io=on"])
+            .arg(image);
+        let mounted = Self {
+            device: run(&mut attach).await?.trim().to_owned(),
+            point: point.to_owned(),
+        };
+        let mut mount = Command::new("mount");
+        mount
+            .args(["-t", "ext4", "-o", "noatime", &mounted.device])
+            .arg(point);
+        if let Err(error) = run(&mut mount).await {
+            let _ = run(Command::new("losetup").args(["-d", &mounted.device])).await;
+            return Err(error.context(format!("mount {}", image.display())));
+        }
+        Ok(mounted)
+    }
+
+    /// A restore abandoned midway may still hold files, so the unmount then waits for them.
+    async fn unmount(self) -> Result<()> {
+        if run(Command::new("umount").arg(&self.point)).await.is_err() {
+            run(Command::new("umount").arg("--lazy").arg(&self.point)).await?;
+        }
+        run(Command::new("losetup").args(["-d", &self.device])).await?;
+        Ok(())
+    }
+}
+
+async fn run(command: &mut Command) -> Result<String> {
+    let output = command.output().await.context("run a disk command")?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?)
 }
