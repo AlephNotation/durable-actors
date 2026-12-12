@@ -14,7 +14,12 @@ struct Node {
 
 #[async_trait]
 impl Starter for Node {
-    async fn start(&self, request: CreateVm, _: Instant) -> Result<SpareHandle, CreateError> {
+    async fn start(
+        &self,
+        request: CreateVm,
+        _: Instant,
+        _: bool,
+    ) -> Result<SpareHandle, CreateError> {
         self.started.notify_one();
         Ok(SpareHandle {
             control_route: self.host.clone(),
@@ -26,6 +31,8 @@ impl Starter for Node {
             node: "node".into(),
         })
     }
+
+    fn assigned(&self, _: &str, _: &AssignmentRequest) {}
 
     async fn retire(&self, name: &str) {
         self.retired.lock().unwrap().push(name.into());

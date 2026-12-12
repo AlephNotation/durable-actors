@@ -23,6 +23,7 @@ mod config;
 mod disks;
 mod jail;
 mod logs;
+mod node_restores;
 mod page_faults;
 mod parked;
 mod size_snapshots;
@@ -186,8 +187,13 @@ impl assigning::Starter for Arc<Vms> {
         &self,
         request: CreateVm,
         received: std::time::Instant,
+        assigned: bool,
     ) -> Result<SpareHandle, CreateError> {
-        self.create(request, received).await
+        self.create(request, received, assigned).await
+    }
+
+    fn assigned(&self, name: &str, assignment: &crate::sandbox::assignment::AssignmentRequest) {
+        self.supply_slot(name, &assignment.environment);
     }
 
     async fn retire(&self, name: &str) {

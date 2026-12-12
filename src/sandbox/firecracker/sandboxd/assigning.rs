@@ -30,8 +30,15 @@ pub(crate) const OUTCOME: &str = "x-assignment-outcome";
 
 #[async_trait]
 pub(super) trait Starter: Send + Sync + 'static {
-    async fn start(&self, request: CreateVm, received: Instant)
-    -> Result<SpareHandle, CreateError>;
+    /// An `assigned` VM's assignment follows in the same request.
+    async fn start(
+        &self,
+        request: CreateVm,
+        received: Instant,
+        assigned: bool,
+    ) -> Result<SpareHandle, CreateError>;
+    /// The VM's assignment arrived, and goes to its host next.
+    fn assigned(&self, name: &str, assignment: &AssignmentRequest);
     async fn retire(&self, name: &str);
 }
 
@@ -62,7 +69,8 @@ pub(super) async fn create(
     let name = request.name.clone();
     let starting = starter.clone();
     // A caller that gives up must not cancel a start halfway: its cell and memory would be lost.
-    let started = tokio::spawn(async move { starting.start(request, received).await });
+    let assigned = rest.is_some();
+    let started = tokio::spawn(async move { starting.start(request, received, assigned).await });
     let Some(rest) = rest else {
         return match joined(started.await) {
             Ok(spare) => Json(spare).into_response(),
@@ -84,6 +92,7 @@ pub(super) async fn create(
             return (StatusCode::BAD_REQUEST, "assignment not received").into_response();
         }
     };
+    starter.assigned(&name, &assignment);
     let answer = deliver(&hosts, &spare, assignment).await;
     if answer.status() != StatusCode::OK {
         starter.retire(&name).await;

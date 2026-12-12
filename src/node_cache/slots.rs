@@ -249,6 +249,27 @@ impl SqliteSlots {
     }
 }
 
+/// Records the closed database the node restored into `parked` as parked at `snapshot`.
+pub(super) async fn record_parked(
+    parked: &Path,
+    actor: &ActorKey,
+    snapshot: SnapshotRef,
+    txid: u64,
+) -> Result<()> {
+    let parked = parked.to_owned();
+    let record = CleanRecord {
+        actor: actor_name(actor),
+        snapshot,
+        txid,
+        base: false,
+    };
+    blocking(move || {
+        describe(&parked.join(DATABASE), record.txid)?;
+        write_record(&parked, &record)
+    })
+    .await
+}
+
 fn check_out(
     parked: &Path,
     target: &Path,

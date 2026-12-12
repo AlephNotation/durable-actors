@@ -152,6 +152,32 @@ async fn a_guest_slot_leaves_a_due_base_for_sandboxd_to_read() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_guest_checks_out_a_database_the_node_restored_under_its_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (cache, slot) = (root.path().join("cache"), root.path().join("active"));
+    let parked = cache
+        .join(PARKED)
+        .join(crate::node_cache::actor_digest(&actor("one")));
+    write_value(&parked.join(DATABASE), 89)?;
+    record_parked(&parked, &actor("one"), snapshot(1), 7).await?;
+
+    std::fs::create_dir_all(&slot)?;
+    let store = Arc::new(DiskStore::open(cache.clone(), 1 << 30, 1 << 10).await?);
+    let uploads = BaseUploads::new(None, store.staging().join("bases"));
+    let layout = Some(SlotLayout::Guest(slot.clone()));
+    let slots = SqliteSlots::open(cache, layout, store, uploads).await?;
+    assert!(slots.is_parked(&actor("one"), "d1").await);
+    let file = slots
+        .check_out(&actor("one"), "guest", Some(snapshot(1)), false)
+        .await?
+        .unwrap();
+
+    assert_eq!(file.txid, 7);
+    assert_eq!(read_value(&slot.join(DATABASE))?, 89);
+    Ok(())
+}
+
 struct Node {
     root: tempfile::TempDir,
     slots: SqliteSlots,

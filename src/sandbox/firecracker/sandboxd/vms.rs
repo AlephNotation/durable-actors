@@ -21,9 +21,10 @@ use super::{
     bases::ParkedBases,
     code_disk::CodeDisks,
     config::SandboxdConfig,
-    disks::{BlankDisks, SCRATCH, SCRATCH_IMAGE, SLOT_IMAGE},
+    disks::{BlankDisks, SCRATCH, SCRATCH_IMAGE, SLOT, SLOT_IMAGE},
     jail::{Jail, Limits},
     logs::{ExitNote, LogSource, relay_console, relay_host_logs},
+    node_restores::{NodeRestores, RestoreSource},
     parked::ParkedDatabases,
     size_snapshots::{self, SizeSnapshots},
     snapshot_store::SnapshotStore,
@@ -53,6 +54,7 @@ const IDLE_CELL_USEC: u64 = 2_000;
 /// 28 s for the host to seal its actor and release its lease, then 10 s to park its database.
 const STOP_GRACE: Duration = Duration::from_secs(45);
 const KILL_WAIT: Duration = Duration::from_secs(5);
+const RESTORED_SLOT: &str = "slot-restored.img";
 
 pub(super) struct Vms {
     config: Arc<SandboxdConfig>,
@@ -66,6 +68,7 @@ pub(super) struct Vms {
     bases: ParkedBases,
     base_uploads: tokio_util::task::TaskTracker,
     restores: Semaphore,
+    node_restores: NodeRestores,
     telemetry: Telemetry,
     state: Mutex<State>,
     standby_wanted: Notify,
@@ -105,6 +108,8 @@ struct Vm {
     memory: Option<(u64, Option<u64>)>,
     oom_kills: u64,
     furnished: bool,
+    /// Its guest mounts the slot once the node has restored its actor, or found nothing to restore.
+    slot_deferred: bool,
 }
 
 /// The VMM process belongs to the task that waits for it to exit.
@@ -160,6 +165,10 @@ impl Vms {
             bases,
             base_uploads: tokio_util::task::TaskTracker::new(),
             restores: Semaphore::new(config.restore_concurrency.max(1)),
+            node_restores: NodeRestores::new(
+                config.directory.join("node-restores"),
+                config.guest.control_plane_url.clone(),
+            ),
             telemetry,
             state: Mutex::new(State {
                 free_cells: (1..=config.cells).collect(),
@@ -173,6 +182,7 @@ impl Vms {
 
     pub async fn prepare(self: &Arc<Self>) -> Result<()> {
         tokio::fs::create_dir_all(self.config.parked()).await?;
+        self.node_restores.prepare().await?;
         self.code.prepare(&self.config).await?;
         tokio::spawn(super::jail::create_cell_cgroups(
             (1..=self.config.cells).collect(),
@@ -219,11 +229,13 @@ impl Vms {
         })
     }
 
-    /// `received` is when its request arrived, before the caller was authorized.
+    /// `received` is when its request arrived, before the caller was authorized. An `assigned`
+    /// VM's assignment follows its create, so the node may restore its actor.
     pub async fn create(
         self: &Arc<Self>,
         request: CreateVm,
         received: Instant,
+        assigned: bool,
     ) -> Result<SpareHandle, CreateError> {
         let received_ms = received.elapsed().as_secs_f64() * 1000.0;
         let size = self.size(&request.resources);
@@ -237,7 +249,7 @@ impl Vms {
             })?;
         let reserved = self.reserve(&request, size)?;
         let (id, started) = (reserved.id, Instant::now());
-        match self.start(&request, size, reserved).await {
+        match self.start(&request, size, reserved, assigned).await {
             Ok(vm) => {
                 tracing::info!(event = "firecracker_vm_started", vm = %request.name, size = %size.key(),
                     received_ms, duration_ms = started.elapsed().as_secs_f64() * 1000.0);
@@ -428,6 +440,7 @@ impl Vms {
                 memory: None,
                 oom_kills: 0,
                 furnished: false,
+                slot_deferred: false,
             },
         );
         Ok(Reserved { id, cell, standby })
@@ -438,6 +451,7 @@ impl Vms {
         request: &CreateVm,
         size: VmSize,
         Reserved { id, cell, standby }: Reserved,
+        assigned: bool,
     ) -> Result<SpareHandle> {
         let marks = Marks::start();
         let bundle = request
@@ -452,7 +466,7 @@ impl Vms {
         let queued = marks.lap();
         let (jail, standby_vmm) = self.jail(cell, standby).await?;
         let furnished = self
-            .furnish_for(request, bundle.as_ref(), id, &jail, size)
+            .furnish_for(request, bundle.as_ref(), id, &jail, size, assigned)
             .await?;
         let token = token();
         let prepared = marks.lap();
@@ -461,6 +475,7 @@ impl Vms {
         self.wire(request, id, &jail, vmm)?;
         let wired = marks.lap();
         let start = GuestStart {
+            defer_mount: furnished.slot_deferred,
             token: &token,
             memory_max_bytes: executor_memory_max_bytes(&request.resources),
             code: furnished.code,
@@ -510,13 +525,16 @@ impl Vms {
         id: u64,
         jail: &Jail,
         size: VmSize,
+        assigned: bool,
     ) -> Result<Furnished> {
         self.exclusively(&request.actor, async {
             let parked = self.parked.take(&request.actor);
-            let furnished = self.furnish(jail, size, parked, bundle).await;
+            let deferred = assigned && parked.is_none();
+            let furnished = self.furnish(jail, size, parked, bundle, deferred).await;
             self.parked.discard(&request.actor).await;
             if let Some(vm) = self.state.lock().unwrap().vm_mut(id) {
                 vm.furnished = true;
+                vm.slot_deferred = deferred;
             }
             furnished
         })
@@ -595,6 +613,7 @@ impl Vms {
         size: VmSize,
         parked: Option<PathBuf>,
         bundle: Option<&ActorBundle>,
+        slot_deferred: bool,
     ) -> Result<Furnished> {
         let code = self.code.link_into(
             &self.config,
@@ -606,13 +625,64 @@ impl Vms {
             Some(disk) => disk,
             None => self.disks.take().await?,
         };
-        jail.adopt(&disk, "slot.img").await?;
+        jail.adopt(&disk, SLOT).await?;
         jail.adopt(&self.scratch.take().await?, SCRATCH).await?;
         Ok(Furnished {
             memory: snapshot.memory,
             hot: snapshot.hot,
             code,
+            slot_deferred,
         })
+    }
+
+    /// Gives a VM started with its slot deferred the disk its assignment's actor needs, then has
+    /// its guest mount it. A blank disk stays when there is nothing to restore or the restore
+    /// fails, and the host restores in the VM instead.
+    pub fn supply_slot(self: &Arc<Self>, name: &str, environment: &HashMap<String, String>) {
+        let jail = {
+            let mut state = self.state.lock().unwrap();
+            let Some(vm) = state.vms.get_mut(name) else {
+                return;
+            };
+            if !std::mem::take(&mut vm.slot_deferred) {
+                return;
+            }
+            vm.jail.clone()
+        };
+        let source = RestoreSource::from_assignment(environment);
+        let (vms, name) = (self.clone(), name.to_owned());
+        tokio::spawn(async move { vms.supply(&jail, &name, source).await });
+    }
+
+    async fn supply(&self, jail: &Jail, name: &str, source: Option<RestoreSource>) {
+        let started = Instant::now();
+        let restored = match source {
+            Some(source) => match self.swap_in_restored(jail, name, source).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(event = "firecracker_node_restore_failed", vm = %name,
+                        error = %format!("{error:#}"), "the host restores its actor instead");
+                    false
+                }
+            },
+            None => false,
+        };
+        match jail.guest(json!({"op": "mount"})).await {
+            Ok(_) => tracing::info!(event = "firecracker_slot_supplied", vm = %name, restored,
+                duration_ms = started.elapsed().as_secs_f64() * 1000.0),
+            Err(error) => tracing::warn!(event = "firecracker_slot_mount_failed", vm = %name,
+                error = %format!("{error:#}")),
+        }
+    }
+
+    /// Parking takes the slot by its usual name, so the restored disk takes it once attached.
+    async fn swap_in_restored(&self, jail: &Jail, name: &str, source: RestoreSource) -> Result<()> {
+        let disk = self.node_restores.disk(name, source).await?;
+        jail.adopt(&disk.image(), RESTORED_SLOT).await?;
+        let drive = json!({"drive_id": "slot", "path_on_host": RESTORED_SLOT});
+        jail.api("PATCH", "/drives/slot", drive).await?;
+        tokio::fs::rename(jail.path(RESTORED_SLOT), jail.path(SLOT)).await?;
+        Ok(())
     }
 
     fn attach(
@@ -740,10 +810,7 @@ impl Vms {
             !self.superseded(sandbox, &vm.actor),
             "a newer VM of the actor started"
         );
-        let parked = self
-            .parked
-            .park(&vm.actor, &vm.jail.path("slot.img"))
-            .await?;
+        let parked = self.parked.park(&vm.actor, &vm.jail.path(SLOT)).await?;
         if let Some(disk) = parked {
             self.bases
                 .upload(&self.base_uploads, vm.actor.clone(), disk, held);
@@ -1004,9 +1071,11 @@ struct Furnished {
     memory: Option<File>,
     hot: PathBuf,
     code: bool,
+    slot_deferred: bool,
 }
 
 struct GuestStart<'a> {
+    defer_mount: bool,
     token: &'a str,
     memory_max_bytes: u64,
     code: bool,
@@ -1029,6 +1098,7 @@ async fn resume(jail: &Jail, start: GuestStart<'_>, name: &str) -> Result<GuestS
             "entropy": entropy()?,
             "memory_max_bytes": start.memory_max_bytes,
             "code": start.code,
+            "defer_mount": start.defer_mount,
             "token": start.token,
             "await_s": start.timeout.as_secs_f64(),
         }))

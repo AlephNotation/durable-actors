@@ -408,6 +408,7 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
             Ok(json!({}))
         }
         Some("usage") => usage(),
+        Some("mount") => mount_deferred(host),
         Some("stop") => {
             kill(host, Signal::SIGTERM).context("stop the host")?;
             Ok(json!({}))
@@ -420,11 +421,12 @@ fn handle(line: &str, host: Pid) -> Result<Value> {
 fn resume(request: &Value, host: Pid) -> Result<Value> {
     let started = Instant::now();
     // The host waits for these disks only once it has an actor, so the guest answers sooner.
-    thread::spawn(move || {
-        if mount_disks().is_err() {
-            let _ = kill(host, Signal::SIGKILL);
-        }
-    });
+    // sandboxd defers them when it may swap in a slot disk it restores the actor into.
+    if request["defer_mount"].as_bool() != Some(true) {
+        thread::spawn(move || {
+            let _ = mount_or_kill(host);
+        });
+    }
     let entropy = set_clock_and_entropy(request)?;
     randomize_ports(&entropy)?;
     let clock_ms = elapsed_ms(started);
@@ -448,6 +450,22 @@ fn resume(request: &Value, host: Pid) -> Result<Value> {
         "ready_ms": elapsed_ms(started) - handed_ms,
         "realtime_ns": now_ns()?,
     }))
+}
+
+fn mount_deferred(host: Pid) -> Result<Value> {
+    if Path::new(SLOT_MOUNTED).exists() {
+        return Ok(json!({}));
+    }
+    let started = Instant::now();
+    mount_or_kill(host)?;
+    Ok(json!({"mount_ms": elapsed_ms(started)}))
+}
+
+/// A host without its disks could never activate.
+fn mount_or_kill(host: Pid) -> Result<()> {
+    mount_disks().inspect_err(|_| {
+        let _ = kill(host, Signal::SIGKILL);
+    })
 }
 
 fn mount_disks() -> Result<()> {

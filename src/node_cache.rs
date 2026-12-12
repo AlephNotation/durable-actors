@@ -132,6 +132,36 @@ pub(crate) async fn serve_guest_slot(
     Ok(GuestSlotKeys(keys))
 }
 
+/// Restores databases into directories laid out as a guest slot's root, each parked at the head
+/// it was restored at, so a slot disk built from one reopens it without a restore.
+pub(crate) struct ParkedRestores(restores::Restores);
+
+impl ParkedRestores {
+    pub(crate) fn new(staging: PathBuf, control_plane_url: Option<String>) -> Self {
+        Self(restores::Restores::new(None, staging, control_plane_url))
+    }
+
+    pub(crate) async fn park_under(
+        &self,
+        root: &std::path::Path,
+        actor: &crate::actor::ActorKey,
+        storage: SlotStorage,
+        head: crate::storage::SnapshotRef,
+    ) -> Result<SlotRestored> {
+        let digest = actor_digest(actor);
+        let parked = root.join(GUEST_CACHE).join(store::PARKED).join(&digest);
+        tokio::fs::create_dir_all(parked.join(slots::DATABASE)).await?;
+        let request = restores::SlotRestore {
+            storage,
+            head: head.clone(),
+            head_bytes: None,
+        };
+        let restored = self.0.restore(actor, &digest, &parked, request).await?;
+        slots::record_parked(&parked, actor, head, restored.txid).await?;
+        Ok(restored)
+    }
+}
+
 struct NodeCacheConfig {
     bind: SocketAddr,
     directory: PathBuf,

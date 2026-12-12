@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 pub(super) const SLOT_IMAGE: &str = "slot.ext4";
 pub(super) const SCRATCH_IMAGE: &str = "scratch.ext4";
 pub(super) const SCRATCH: &str = "scratch.img";
+pub(super) const SLOT: &str = "slot.img";
 
 pub(super) struct BlankDisks {
     image: PathBuf,
@@ -73,17 +74,21 @@ impl BlankDisks {
 /// A database disk holds a 10 GB database beside its downloads and an export. Nothing on a scratch
 /// disk outlives its VM, so it has no journal.
 pub(super) async fn format_images(directory: &Path) -> Result<()> {
-    let slot = "lazy_itable_init=0,lazy_journal_init=1";
-    format(
-        &directory.join(SLOT_IMAGE),
-        24 << 30,
-        &["-L", "slot", "-E", slot],
-    )
-    .await?;
+    format(&directory.join(SLOT_IMAGE), SLOT_BYTES, &SLOT_OPTIONS).await?;
     let scratch = "root_owner=10001:10001,lazy_itable_init=0";
     let options = ["-L", "scratch", "-O", "^has_journal", "-E", scratch];
     format(&directory.join(SCRATCH_IMAGE), 10 << 30, &options).await
 }
+
+/// A slot disk that starts with the files under `root`.
+pub(super) async fn format_slot_from(image: &Path, root: &Path) -> Result<()> {
+    let root = root.to_str().context("slot root is not UTF-8")?;
+    let options: Vec<&str> = SLOT_OPTIONS.into_iter().chain(["-d", root]).collect();
+    format(image, SLOT_BYTES, &options).await
+}
+
+const SLOT_BYTES: u64 = 24 << 30;
+const SLOT_OPTIONS: [&str; 4] = ["-L", "slot", "-E", "lazy_itable_init=0,lazy_journal_init=1"];
 
 async fn format(image: &Path, bytes: u64, options: &[&str]) -> Result<()> {
     tokio::fs::File::create(image).await?.set_len(bytes).await?;
