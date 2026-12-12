@@ -48,6 +48,22 @@ impl EpochListing {
         }
         Ok(segments)
     }
+
+    /// Segments holding no version above `floor`: each ends before the next listed segment starts.
+    /// The last one, and any listed only by key, may hold anything.
+    pub(super) fn segments_through(&self, floor: u64) -> BTreeSet<String> {
+        let starts: BTreeSet<u64> = self.manifests.iter().map(|m| m.first_version).collect();
+        self.manifests
+            .iter()
+            .filter(|manifest| {
+                starts
+                    .range(manifest.first_version + 1..)
+                    .next()
+                    .is_some_and(|next| *next <= floor.saturating_add(1))
+            })
+            .filter_map(|manifest| manifest.key().ok())
+            .collect()
+    }
 }
 
 /// Manifests as objects in the archive bucket, next to the segments' legacy batches.

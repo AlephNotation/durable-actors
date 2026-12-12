@@ -91,8 +91,13 @@ impl LogStorage {
         let mut records = BTreeMap::new();
         // Live segments read as bounded ranges, and archived ones through their indexes.
         let live = self.live_manifests();
-        let skip =
-            |listing: &EpochListing, key: &str| live.contains(key) || archived(&listing.keys, key);
+        let below: BTreeSet<String> = epochs
+            .iter()
+            .flat_map(|(_, listing)| listing.segments_through(first))
+            .collect();
+        let skip = |listing: &EpochListing, key: &str| {
+            live.contains(key) || below.contains(key) || archived(&listing.keys, key)
+        };
         let read = self
             .read_segments(&epochs, false, &skip, &mut |object, state| {
                 if super::super::snapshots::version(&object)

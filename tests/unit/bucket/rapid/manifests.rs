@@ -153,6 +153,31 @@ async fn moving_manifests_publish_to_both_stores_and_read_either() -> Result<()>
     .await
 }
 
+#[test]
+fn a_restore_skips_segments_that_end_at_or_below_its_floor() -> Result<()> {
+    let f = Fixture::new()?;
+    let segment = |id: &str, first_version| Manifest {
+        format: 1,
+        id: id.into(),
+        stream: f.stream.clone(),
+        first_version,
+        replicas: Vec::new(),
+    };
+    let listing = manifests::EpochListing {
+        keys: Default::default(),
+        manifests: vec![segment("a", 1), segment("b", 101), segment("c", 201)],
+    };
+    let key = |id| segment(id, 0).key().unwrap();
+
+    assert!(listing.segments_through(99).is_empty());
+    assert_eq!(listing.segments_through(100), [key("a")].into());
+    assert_eq!(
+        listing.segments_through(10_000),
+        [key("a"), key("b")].into()
+    );
+    Ok(())
+}
+
 fn store_with(f: &Fixture, manifests: Arc<dyn ManifestStore>) -> Result<RapidSnapshots> {
     RapidSnapshots::new(
         f.archive.clone(),
