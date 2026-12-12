@@ -76,6 +76,15 @@ impl ParkedBases {
     }
 }
 
+impl ParkedBases {
+    /// Uploads `file`, a database the node restored at `snapshot`, as the actor's base.
+    pub async fn upload_restored(&self, file: &Path, snapshot: &SnapshotRef, txid: u64) {
+        if let Some(bucket) = &self.bucket {
+            upload_base(bucket.as_ref(), file, snapshot, txid).await;
+        }
+    }
+}
+
 fn copy_out(
     actor: &ActorKey,
     disk: &Path,

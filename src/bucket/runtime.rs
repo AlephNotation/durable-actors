@@ -89,6 +89,10 @@ impl RuntimeStorageReader {
             .await
     }
 
+    pub(crate) async fn take_session_base(&self, version: u64) -> bool {
+        self.snapshots.take_session_base(version).await
+    }
+
     pub(crate) async fn read_sqlite(
         &self,
         snapshot: VerifiedSnapshot,

@@ -333,6 +333,8 @@ impl DatabaseSession {
         let version = cached.state_version;
         if publication.is_err() {
             self.activation = None;
+        } else if let Some(head) = cached.published_snapshot() {
+            self.storage.request_node_base(head).await;
         }
         self.cached_state = if publication.is_err() && cached.pending.is_none() {
             None

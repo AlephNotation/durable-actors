@@ -68,7 +68,7 @@ pub(super) struct Vms {
     bases: ParkedBases,
     base_uploads: tokio_util::task::TaskTracker,
     restores: Semaphore,
-    node_restores: NodeRestores,
+    node_restores: Arc<NodeRestores>,
     telemetry: Telemetry,
     state: Mutex<State>,
     standby_wanted: Notify,
@@ -165,10 +165,10 @@ impl Vms {
             bases,
             base_uploads: tokio_util::task::TaskTracker::new(),
             restores: Semaphore::new(config.restore_concurrency.max(1)),
-            node_restores: NodeRestores::new(
+            node_restores: Arc::new(NodeRestores::new(
                 config.directory.join("node-restores"),
                 config.guest.control_plane_url.clone(),
-            ),
+            )),
             telemetry,
             state: Mutex::new(State {
                 free_cells: (1..=config.cells).collect(),
@@ -843,9 +843,37 @@ impl Vms {
             Some((name, cores, usage.await.ok()?.ok()?))
         }))
         .await;
-        let samples = self.samples(measured.into_iter().flatten().collect(), quiet);
+        let measured: Vec<_> = measured.into_iter().flatten().collect();
+        self.build_requested_bases(&measured);
+        let samples = self.samples(measured, quiet);
         if let Err(error) = self.telemetry.usage(samples).await {
             tracing::warn!(error = %format!("{error:#}"), "VM usage not reported");
+        }
+    }
+
+    fn build_requested_bases(&self, measured: &[(String, Option<f64>, serde_json::Value)]) {
+        for (name, _, usage) in measured {
+            let Some(request) = usage.get("base").filter(|base| !base.is_null()) else {
+                continue;
+            };
+            let Some(actor) = self
+                .state
+                .lock()
+                .unwrap()
+                .vms
+                .get(name)
+                .map(|vm| vm.actor.clone())
+            else {
+                continue;
+            };
+            let (restores, bases) = (self.node_restores.clone(), self.bases.clone());
+            let request = request.clone();
+            self.base_uploads.spawn(async move {
+                if let Err(error) = restores.base(&actor, request, &bases).await {
+                    tracing::warn!(event = "firecracker_node_base_failed",
+                        error = %format!("{error:#}"));
+                }
+            });
         }
     }
 

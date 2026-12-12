@@ -1047,3 +1047,15 @@ fn a_full_disk_is_not_an_unavailable_replica() {
     assert!(reader::out_of_space(&full));
     assert!(!reader::out_of_space(&anyhow::anyhow!("zone offline")));
 }
+
+#[test]
+fn a_long_session_takes_a_base_once_its_history_outgrows_a_restore() {
+    let resumed = crate::bucket::recovery::CheckpointProgress::default();
+    let mut progress = checkpoint::Progress::resume(resumed, 0);
+    progress.logged(1 << 20);
+    assert!(!progress.take_session_base(100));
+    assert!(progress.take_session_base(16_384));
+    assert!(!progress.take_session_base(16_385));
+    progress.logged(256 << 20);
+    assert!(progress.take_session_base(16_400));
+}

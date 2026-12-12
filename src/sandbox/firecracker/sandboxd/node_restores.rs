@@ -1,7 +1,8 @@
 //! An assigned VM whose actor has no parked disk here resumes with its slot unmounted. sandboxd
 //! restores the actor at its claimed head into a new slot disk, parked as the guest's cache keeps
 //! it, and swaps that disk in before the guest mounts it; the host reopens it like any parked
-//! database. The restore's downloads use the node's memory, never the VM's.
+//! database. The restore's downloads use the node's memory, never the VM's. A busy session's
+//! host asks for bases the same way, so a long session leaves little for its next restore.
 
 use std::{
     collections::HashMap,
@@ -9,13 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
-use super::disks::format_slot_from;
+use super::{bases::ParkedBases, disks::format_slot_from};
 use crate::{
     actor::ActorKey,
     bucket::access::{BucketLocation, HostStorageConfig},
-    node_cache::{ParkedRestores, SlotStorage},
+    node_cache::{ParkedRestores, SlotRestore, SlotStorage},
     ownership::ActorClaim,
     storage::SnapshotRef,
 };
@@ -26,6 +27,8 @@ const DEADLINE: Duration = Duration::from_secs(40);
 
 pub(super) struct NodeRestores {
     restores: ParkedRestores,
+    /// Their own restore budget, so bases never hold up a wake.
+    bases: ParkedRestores,
     directory: PathBuf,
 }
 
@@ -36,8 +39,8 @@ pub(super) struct RestoreSource {
     storage: SlotStorage,
 }
 
-/// A slot disk in the node's own directory, deleted with it unless moved out first.
-pub(super) struct SlotDisk {
+/// A directory of the node's own, deleted with whatever was not moved out of it.
+pub(super) struct Work {
     work: Option<tempfile::TempDir>,
 }
 
@@ -73,7 +76,11 @@ impl RestoreSource {
 impl NodeRestores {
     pub fn new(directory: PathBuf, control_plane_url: String) -> Self {
         Self {
-            restores: ParkedRestores::new(directory.join("staging"), Some(control_plane_url)),
+            restores: ParkedRestores::new(
+                directory.join("staging"),
+                Some(control_plane_url.clone()),
+            ),
+            bases: ParkedRestores::new(directory.join("base-staging"), Some(control_plane_url)),
             directory,
         }
     }
@@ -86,12 +93,10 @@ impl NodeRestores {
         Ok(())
     }
 
-    pub async fn disk(&self, name: &str, source: RestoreSource) -> Result<SlotDisk> {
+    pub async fn disk(&self, name: &str, source: RestoreSource) -> Result<Work> {
         let started = Instant::now();
-        tokio::fs::create_dir_all(&self.directory).await?;
-        let work = tempfile::TempDir::new_in(&self.directory)?;
-        let tree = work.path().join("tree");
-        let disk = SlotDisk { work: Some(work) };
+        let disk = self.work().await?;
+        let tree = disk.path().join("tree");
         let restore = self
             .restores
             .park_under(&tree, &source.actor, source.storage, source.head);
@@ -105,17 +110,51 @@ impl NodeRestores {
             restore_ms = restored_ms, image_ms = elapsed_ms(started) - restored_ms);
         Ok(disk)
     }
+
+    /// Uploads `actor`'s database at the head its host asked for as a base. The host's tokens
+    /// read only its own actor's history, so the request can name no other.
+    pub async fn base(
+        &self,
+        actor: &ActorKey,
+        request: serde_json::Value,
+        uploads: &ParkedBases,
+    ) -> Result<()> {
+        let request: SlotRestore = serde_json::from_value(request)?;
+        let head = request.head.clone();
+        ensure!(
+            crate::storage_paths::actor_from_snapshot(&head.object)? == *actor,
+            "the base request names another actor"
+        );
+        let started = Instant::now();
+        let work = self.work().await?;
+        let (file, restored) = self.bases.restore_into(work.path(), actor, request).await?;
+        let restore_ms = elapsed_ms(started);
+        uploads.upload_restored(&file, &head, restored.txid).await;
+        tracing::info!(event = "firecracker_node_base_built", state_version = head.state_version,
+            source = %restored.source, restore_ms, duration_ms = elapsed_ms(started));
+        Ok(())
+    }
+
+    async fn work(&self) -> Result<Work> {
+        tokio::fs::create_dir_all(&self.directory).await?;
+        Ok(Work {
+            work: Some(tempfile::TempDir::new_in(&self.directory)?),
+        })
+    }
 }
 
-impl SlotDisk {
+impl Work {
+    pub fn path(&self) -> &std::path::Path {
+        self.work.as_ref().expect("held until dropped").path()
+    }
+
     pub fn image(&self) -> PathBuf {
-        let work = self.work.as_ref().expect("held until dropped");
-        work.path().join("slot.img")
+        self.path().join("slot.img")
     }
 }
 
 /// Deleting a restored database can take a while, so it runs off the async workers.
-impl Drop for SlotDisk {
+impl Drop for Work {
     fn drop(&mut self) {
         let work = self.work.take();
         tokio::task::spawn_blocking(move || drop(work));

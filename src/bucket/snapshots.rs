@@ -171,6 +171,11 @@ pub(crate) trait SnapshotStore: Send + Sync {
             base: resolved.base,
         })
     }
+    /// Whether this session's history needs a base at its head `version` before it ends; if so, it
+    /// counts from that base, which someone else builds.
+    async fn take_session_base(&self, _version: u64) -> bool {
+        false
+    }
     /// Records the progress of a restore the node made for this host, as if the host had made it.
     async fn restored_elsewhere(
         &self,

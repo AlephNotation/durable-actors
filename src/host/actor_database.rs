@@ -58,6 +58,9 @@ pub(crate) trait ActorStorage: Send + Sync {
     fn base_due(&self) -> bool {
         false
     }
+    /// Asks the node for a base at the published `head` when the session's history has grown too
+    /// long for a restore to replay.
+    async fn request_node_base(&self, _head: &crate::storage::SnapshotRef) {}
     /// What the node file service needs to restore this actor's database, for a store whose
     /// databases the node restores.
     fn slot_storage(&self) -> Option<crate::node_cache::SlotStorage> {

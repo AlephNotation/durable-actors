@@ -271,6 +271,31 @@ impl ActorStorage for HostStorage {
             .await
     }
 
+    async fn request_node_base(&self, head: &crate::storage::SnapshotRef) {
+        let Some(path) = std::env::var_os("DURABLE_ACTORS_GUEST_BASE_REQUEST") else {
+            return;
+        };
+        let Some(storage) = self.slot_storage() else {
+            return;
+        };
+        if !self.runtime.take_session_base(head.state_version).await {
+            return;
+        }
+        let request = crate::node_cache::SlotRestore {
+            storage,
+            head: head.clone(),
+            head_bytes: None,
+        };
+        match write_replacing(std::path::Path::new(&path), &request).await {
+            Ok(()) => tracing::info!(
+                event = "sqlite_node_base_requested",
+                state_version = head.state_version
+            ),
+            Err(error) => tracing::warn!(event = "sqlite_node_base_request_failed",
+                error = %format!("{error:#}")),
+        }
+    }
+
     fn slot_storage(&self) -> Option<crate::node_cache::SlotStorage> {
         let forwarding = self.forwarding.as_ref()?;
         let tokens = forwarding.credentials.tokens.read().unwrap();
@@ -590,6 +615,14 @@ impl CredentialsProvider for HostCredentials {
     async fn universe_domain(&self) -> Option<String> {
         Some("googleapis.com".into())
     }
+}
+
+/// The reader sees the old file or the new one, never half of either.
+async fn write_replacing(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let staged = path.with_extension("tmp");
+    tokio::fs::write(&staged, serde_json::to_vec(value)?).await?;
+    tokio::fs::rename(&staged, path).await?;
+    Ok(())
 }
 
 #[cfg(test)]

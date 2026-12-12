@@ -42,6 +42,9 @@ const SIGNALS: &str = "/run/spare";
 const READY: &str = "/run/spare/ready";
 const RESUME: &str = "/run/spare/resume";
 const SLOT_MOUNTED: &str = "/run/spare/slot-mounted";
+/// A base the host asks the node to build, passed on with the next usage sample.
+const BASE_REQUEST: &str = "/run/spare/base-request";
+const MAX_BASE_REQUEST_BYTES: u64 = 64 << 10;
 const CGROUPS: &str = "/sys/fs/cgroup";
 const VM_CGROUP: &str = "/sys/fs/cgroup/vm";
 const HOST_CGROUP: &str = "/sys/fs/cgroup/vm/host";
@@ -208,6 +211,7 @@ fn start_host(options: &HashMap<String, String>) -> Result<(impl Read + Send + '
         ("DURABLE_ACTORS_SPARE_RESUME_FILE", RESUME),
         ("DURABLE_ACTORS_SPARE_READY_FILE", READY),
         ("DURABLE_ACTORS_GUEST_SLOT_MOUNTED", SLOT_MOUNTED),
+        ("DURABLE_ACTORS_GUEST_BASE_REQUEST", BASE_REQUEST),
         ("DURABLE_ACTORS_EXECUTOR_SOCKET", "/tmp/executor.sock"),
         ("DURABLE_ACTORS_EXECUTOR_CGROUP", ACTOR_CGROUP),
         (
@@ -653,7 +657,18 @@ fn usage() -> Result<Value> {
     Ok(json!({
         "memory_bytes": working_set(current.trim().parse()?, &read("memory.stat")?),
         "memory_peak_bytes": read("memory.peak")?.trim().parse::<u64>()?,
+        "base": take_base_request(),
     }))
+}
+
+fn take_base_request() -> Option<Value> {
+    let file = File::open(BASE_REQUEST).ok()?;
+    let _ = fs::remove_file(BASE_REQUEST);
+    let mut bytes = Vec::new();
+    file.take(MAX_BASE_REQUEST_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Page cache the kernel can drop without the actor noticing does not count, as with kubelet.

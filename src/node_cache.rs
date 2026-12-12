@@ -13,7 +13,7 @@ mod store;
 
 pub(crate) use bases::upload as upload_base;
 pub(crate) use client::{NodeCacheClient, NodeCacheConnection};
-pub(crate) use restores::{SlotRestored, SlotStorage};
+pub(crate) use restores::{SlotRestore, SlotRestored, SlotStorage};
 pub(crate) use slots::{SlotFile, due_base};
 
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
@@ -148,17 +148,32 @@ impl ParkedRestores {
         storage: SlotStorage,
         head: crate::storage::SnapshotRef,
     ) -> Result<SlotRestored> {
-        let digest = actor_digest(actor);
-        let parked = root.join(GUEST_CACHE).join(store::PARKED).join(&digest);
-        tokio::fs::create_dir_all(parked.join(slots::DATABASE)).await?;
-        let request = restores::SlotRestore {
+        let parked = root
+            .join(GUEST_CACHE)
+            .join(store::PARKED)
+            .join(actor_digest(actor));
+        let request = SlotRestore {
             storage,
             head: head.clone(),
             head_bytes: None,
         };
-        let restored = self.0.restore(actor, &digest, &parked, request).await?;
+        let (_, restored) = self.restore_into(&parked, actor, request).await?;
         slots::record_parked(&parked, actor, head, restored.txid).await?;
         Ok(restored)
+    }
+
+    /// Writes `actor`'s database at the request's head to the returned file under `directory`.
+    pub(crate) async fn restore_into(
+        &self,
+        directory: &std::path::Path,
+        actor: &crate::actor::ActorKey,
+        request: SlotRestore,
+    ) -> Result<(PathBuf, SlotRestored)> {
+        let database = directory.join(slots::DATABASE);
+        tokio::fs::create_dir_all(&database).await?;
+        let slot = directory.to_string_lossy();
+        let restored = self.0.restore(actor, &slot, directory, request).await?;
+        Ok((database.join(slots::DATABASE_FILE), restored))
     }
 }
 

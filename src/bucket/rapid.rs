@@ -203,6 +203,12 @@ impl SnapshotStore for RapidSnapshots {
     async fn latest(&self, prefix: &str) -> Result<Option<(String, Payload)>> {
         self.storage.latest(prefix, false).await
     }
+    async fn take_session_base(&self, version: u64) -> bool {
+        let mut session = self.session.lock().await;
+        session
+            .as_mut()
+            .is_some_and(|session| session.take_session_base(version))
+    }
     async fn restored_elsewhere(
         &self,
         snapshot: &crate::storage::VerifiedSnapshot,

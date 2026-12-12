@@ -121,6 +121,10 @@ impl Session {
         Ok(())
     }
 
+    pub fn take_session_base(&mut self, version: u64) -> bool {
+        self.healthy && self.version == version && self.checkpoint.take_session_base(version)
+    }
+
     pub async fn restored(
         &mut self,
         snapshot: &crate::storage::VerifiedSnapshot,
