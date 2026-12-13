@@ -287,7 +287,19 @@ impl ObjectPlacementStore for Ownerships {
 
 #[async_trait]
 impl crate::host_leases::AbandonedLeases for Ownerships {
-    async fn release(&self, actor: &ActorKey, host: &HostId, session_id: &str) -> Result<()> {
-        Ownerships::release(self, actor, host, session_id, None).await
+    async fn release(
+        &self,
+        actor: &ActorKey,
+        host: &HostId,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        let session = match session_id {
+            Some(session) => session.to_owned(),
+            None => match self.load(actor).await? {
+                Some(stored) if stored.record.lease.id == *host => stored.record.lease.session_id,
+                _ => return Ok(()),
+            },
+        };
+        Ownerships::release(self, actor, host, &session, None).await
     }
 }

@@ -26,7 +26,7 @@ impl SandboxProvider for Provider {
         }
         Ok(spares
             .iter()
-            .filter(|spare| spare.name == "do-actor-done" || spare.name == "do-actor-evicted")
+            .filter(|spare| spare.name.ends_with("-done") || spare.name == "do-actor-evicted")
             .map(|spare| spare.resource_id.clone())
             .collect())
     }
@@ -230,9 +230,10 @@ impl AbandonedLeases for ReleasedLeases {
         &self,
         actor: &ActorKey,
         host: &crate::host::HostId,
-        session: &str,
+        session: Option<&str>,
     ) -> Result<()> {
-        let released = (actor.clone(), host.as_str().to_owned(), session.to_owned());
+        let session = session.unwrap_or_default().to_owned();
+        let released = (actor.clone(), host.as_str().to_owned(), session);
         self.0.lock().unwrap().push(released);
         Ok(())
     }
@@ -242,7 +243,7 @@ struct UnreachableLeases;
 
 #[async_trait::async_trait]
 impl AbandonedLeases for UnreachableLeases {
-    async fn release(&self, _: &ActorKey, _: &crate::host::HostId, _: &str) -> Result<()> {
+    async fn release(&self, _: &ActorKey, _: &crate::host::HostId, _: Option<&str>) -> Result<()> {
         anyhow::bail!("lease store unavailable")
     }
 }
@@ -333,6 +334,32 @@ async fn a_stopped_hosts_lease_is_released_but_a_stopped_spare_has_none() -> Res
         assert_eq!(
             *leases.0.lock().unwrap(),
             [(counter(), "host".to_owned(), "done".to_owned())]
+        );
+        assert_eq!(spares(&pool).await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_stopped_pool_spares_lease_is_released_though_its_name_has_no_session() -> Result<()> {
+    with_postgres(async |fixture| {
+        let leases = Arc::new(ReleasedLeases::default());
+        let pool = leased_pool(&fixture.url, leases.clone()).await?;
+        pool.store.0.execute(
+            "INSERT INTO durable_actors_spares (name, pool_key, status, handle, expires_at) VALUES ('vm-done', 'warm', 'ready', $1, clock_timestamp() + interval '10 minutes')",
+            &[&serde_json::to_string(&sandbox("vm-done"))?],
+        ).await?;
+        let spare = pool
+            .store
+            .claim("warm", "host", "revision", None, Some(&counter()))
+            .await?
+            .context("claim the warm spare")?;
+        pool.remember("host", "revision", &spare).await?;
+        pool.forget_stopped().await?;
+        assert_eq!(
+            *leases.0.lock().unwrap(),
+            [(counter(), "host".to_owned(), String::new())]
         );
         assert_eq!(spares(&pool).await?, 0);
         Ok(())

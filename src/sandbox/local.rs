@@ -307,7 +307,7 @@ impl LocalRuntime {
             return;
         };
         if let Err(error) = leases
-            .release(actor, &request.host_id, &request.session_id)
+            .release(actor, &request.host_id, Some(&request.session_id))
             .await
         {
             warn!(%error, "failed to release local host lease");

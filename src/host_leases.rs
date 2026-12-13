@@ -74,8 +74,14 @@ pub trait HostLeaseRegistry: Send + Sync {
     async fn unregister(&self, id: &HostId, session_id: &str) -> Result<()>;
 }
 
-/// Ends the lease of a host that can no longer give it up.
+/// Ends the lease of a host that can no longer give it up. Without a session it ends whichever
+/// session `host` holds: host IDs are unique per claim.
 #[async_trait]
 pub trait AbandonedLeases: Send + Sync {
-    async fn release(&self, actor: &ActorKey, host: &HostId, session_id: &str) -> Result<()>;
+    async fn release(
+        &self,
+        actor: &ActorKey,
+        host: &HostId,
+        session_id: Option<&str>,
+    ) -> Result<()>;
 }

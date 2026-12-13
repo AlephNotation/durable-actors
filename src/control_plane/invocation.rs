@@ -228,7 +228,14 @@ where
     let started = Instant::now();
     let mut host_state = HostState::Warm;
     loop {
-        let mut target = resolve().await?;
+        let mut target = match resolve().await {
+            Ok(target) => target,
+            Err(error) if error.host_not_ready() && Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if target.host_state == HostState::Cold {
             host_state = HostState::Cold;
         }

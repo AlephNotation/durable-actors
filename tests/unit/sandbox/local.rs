@@ -271,11 +271,17 @@ struct ReleasedLeases(std::sync::Mutex<Vec<(ActorKey, HostId, String)>>);
 
 #[async_trait]
 impl AbandonedLeases for ReleasedLeases {
-    async fn release(&self, actor: &ActorKey, host: &HostId, session_id: &str) -> Result<()> {
+    async fn release(
+        &self,
+        actor: &ActorKey,
+        host: &HostId,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        let session = session_id.unwrap_or_default().to_owned();
         self.0
             .lock()
             .unwrap()
-            .push((actor.clone(), host.clone(), session_id.to_owned()));
+            .push((actor.clone(), host.clone(), session));
         Ok(())
     }
 }

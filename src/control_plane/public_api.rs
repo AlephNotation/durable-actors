@@ -706,6 +706,7 @@ pub(super) struct ApiError {
     message: String,
     details: Option<Value>,
     retry_after_seconds: Option<u64>,
+    host_not_ready: bool,
 }
 
 impl ApiError {
@@ -779,7 +780,9 @@ impl ApiError {
         } else if error.is::<super::service::RegionConflict>() {
             Self::conflict(error.to_string())
         } else {
-            Self::unavailable(format!("actor host is unavailable: {error:#}"))
+            let mut response = Self::unavailable(format!("actor host is unavailable: {error:#}"));
+            response.host_not_ready = error.is::<crate::sandbox::HostNotReady>();
+            response
         }
     }
 
@@ -839,7 +842,13 @@ impl ApiError {
             message: message.into(),
             details: None,
             retry_after_seconds: None,
+            host_not_ready: false,
         }
+    }
+
+    /// The actor's owning host is between states, so resolving it again soon may succeed.
+    pub(super) fn host_not_ready(&self) -> bool {
+        self.host_not_ready
     }
 }
 

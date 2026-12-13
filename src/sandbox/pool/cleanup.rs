@@ -55,7 +55,7 @@ impl SparePool {
         for row in stopped {
             if let (Some(leases), Some((actor, host, session))) =
                 (&self.abandoned_leases, assigned_host(row))
-                && let Err(error) = leases.release(&actor, &host, &session).await
+                && let Err(error) = leases.release(&actor, &host, session.as_deref()).await
             {
                 warn!(error = %format!("{error:#}"), host = host.as_str(), "stopped host's lease not released");
                 continue;
@@ -66,15 +66,16 @@ impl SparePool {
     }
 }
 
-fn assigned_host(row: &tokio_postgres::Row) -> Option<(ActorKey, HostId, String)> {
-    let session = crate::sandbox::actor_sandbox_session(row.get("name"))?;
+/// A pool spare's name carries no session, unlike a sandbox reserved for one host.
+fn assigned_host(row: &tokio_postgres::Row) -> Option<(ActorKey, HostId, Option<String>)> {
+    let session = crate::sandbox::actor_sandbox_session(row.get("name")).map(str::to_owned);
     let actor = ActorKey {
         project_id: row.get::<_, Option<String>>("project_id")?,
         actor_name: row.get::<_, Option<String>>("actor_name")?,
         actor_id: row.get::<_, Option<String>>("actor_id")?,
     };
     let host = HostId::new(row.get::<_, Option<String>>("host_id")?);
-    Some((actor, host, session.to_owned()))
+    Some((actor, host, session))
 }
 
 #[cfg(test)]
