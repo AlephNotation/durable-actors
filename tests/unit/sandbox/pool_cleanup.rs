@@ -248,8 +248,16 @@ impl AbandonedLeases for UnreachableLeases {
 }
 
 async fn leased_pool(url: &str, leases: Arc<dyn AbandonedLeases>) -> Result<Arc<SparePool>> {
+    observed_pool(url, leases, false).await
+}
+
+async fn observed_pool(
+    url: &str,
+    leases: Arc<dyn AbandonedLeases>,
+    unreachable: bool,
+) -> Result<Arc<SparePool>> {
     let provider = Arc::new(Provider {
-        fail: false.into(),
+        fail: unreachable.into(),
         pause: None.into(),
         reaped: 0.into(),
     });
@@ -293,6 +301,13 @@ fn sandbox(name: &str) -> SpareHandle {
         canonical_region: "region".into(),
         control_route: "http://host:7102".into(),
         control_token: "token".into(),
+    }
+}
+
+fn sandbox_on(name: &str, node: &str) -> SpareHandle {
+    SpareHandle {
+        node: node.into(),
+        ..sandbox(name)
     }
 }
 
@@ -373,6 +388,53 @@ async fn a_host_whose_stop_failed_keeps_its_lease_and_is_retired_again() -> Resu
             .await?;
         pool.retire_config("revision", "project").await?;
         assert!(pool.cleanup().await.is_err());
+        assert!(leases.0.lock().unwrap().is_empty());
+        assert_eq!(spares(&pool).await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unreached_hosts_node_is_inspected_at_once() -> Result<()> {
+    with_postgres(async |fixture| {
+        let leases = Arc::new(ReleasedLeases::default());
+        let pool = leased_pool(&fixture.url, leases.clone()).await?;
+        for (session, host, node) in [
+            ("done", "unreached", "node-a"),
+            ("live", "neighbor", "node-a"),
+            ("evicted", "elsewhere", "node-b"),
+        ] {
+            pool.reserve_host(session, host, "revision", Some(&counter()))
+                .await?;
+            let sandbox = sandbox_on(&format!("do-actor-{session}"), node);
+            pool.remember(host, "revision", &sandbox).await?;
+        }
+        pool.forget_if_stopped("unreached").await?;
+        assert_eq!(
+            *leases.0.lock().unwrap(),
+            [(counter(), "unreached".to_owned(), "done".to_owned())]
+        );
+        assert_eq!(spares(&pool).await?, 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unreached_host_keeps_its_lease_while_its_sandboxd_is_unreachable() -> Result<()> {
+    with_postgres(async |fixture| {
+        let leases = Arc::new(ReleasedLeases::default());
+        let pool = observed_pool(&fixture.url, leases.clone(), true).await?;
+        pool.reserve_host("done", "unreached", "revision", Some(&counter()))
+            .await?;
+        pool.remember(
+            "unreached",
+            "revision",
+            &sandbox_on("do-actor-done", "node-a"),
+        )
+        .await?;
+        assert!(pool.forget_if_stopped("unreached").await.is_err());
         assert!(leases.0.lock().unwrap().is_empty());
         assert_eq!(spares(&pool).await?, 1);
         Ok(())

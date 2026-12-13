@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
+use moka::ops::compute::Op;
 
 use super::{
     ActorHostHandle, CreateSpareRequest, SpareHandle,
@@ -65,6 +66,14 @@ pub(crate) struct Fleet {
     config: FirecrackerConfig,
     view: Mutex<FleetView>,
     surveying: tokio::sync::Mutex<()>,
+    inventories: moka::future::Cache<String, Observed>,
+}
+
+/// A sandboxd's running VMs as its inventory taken at `at` listed them; `None` if it didn't answer.
+#[derive(Clone)]
+struct Observed {
+    at: Instant,
+    vms: Option<Arc<HashSet<String>>>,
 }
 
 #[derive(Default)]
@@ -74,6 +83,7 @@ struct FleetView {
 }
 
 const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
+const INVENTORY_REUSE: Duration = Duration::from_secs(1);
 
 /// The assignment a create carries, once the control plane has it; `None` if it never will.
 type PendingAssignment = futures_util::future::Shared<BoxFuture<'static, Option<Bytes>>>;
@@ -102,6 +112,9 @@ impl Fleet {
             config,
             view: Mutex::default(),
             surveying: tokio::sync::Mutex::new(()),
+            inventories: moka::future::Cache::builder()
+                .time_to_live(INVENTORY_REUSE)
+                .build(),
         })
     }
 
@@ -455,6 +468,7 @@ impl SandboxCluster for Arc<Fleet> {
     }
 
     async fn stopped_spares(&self, spares: &[SpareHandle]) -> Result<Vec<String>> {
+        let since = Instant::now();
         let listed = self.daemons().await?;
         let daemons: HashSet<&str> = spares
             .iter()
@@ -464,19 +478,43 @@ impl SandboxCluster for Arc<Fleet> {
             daemons
                 .into_iter()
                 .filter(|sandboxd| listed.contains(*sandboxd))
-                .map(|sandboxd| async move { (sandboxd, self.inventory(sandboxd).await) }),
+                .map(|sandboxd| async move { (sandboxd, self.running_vms(sandboxd, since).await) }),
         )
         .await
         .into_iter()
-        .filter_map(|(sandboxd, inventory)| match inventory {
-            Ok(inventory) => Some((sandboxd, inventory.vms.into_iter().collect())),
+        .filter_map(|(sandboxd, vms)| Some((sandboxd, vms?)))
+        .collect();
+        stopped(spares, &running)
+    }
+}
+
+impl Fleet {
+    /// Callers asking about one sandboxd at once share a single inventory request. One taken
+    /// before `since` is never reused: it can't list a VM whose record was read after it.
+    async fn running_vms(&self, sandboxd: &str, since: Instant) -> Option<Arc<HashSet<String>>> {
+        self.inventories
+            .entry_by_ref(sandboxd)
+            .and_compute_with(|cached| async move {
+                match cached {
+                    Some(cached) if cached.value().at >= since => Op::Nop,
+                    _ => Op::Put(self.observe(sandboxd).await),
+                }
+            })
+            .await
+            .into_entry()
+            .and_then(|entry| entry.into_value().vms)
+    }
+
+    async fn observe(&self, sandboxd: &str) -> Observed {
+        let at = Instant::now();
+        let vms = match self.inventory(sandboxd).await {
+            Ok(inventory) => Some(Arc::new(inventory.vms.into_iter().collect())),
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), sandboxd, "sandboxd unavailable");
                 None
             }
-        })
-        .collect();
-        stopped(spares, &running)
+        };
+        Observed { at, vms }
     }
 }
 
@@ -512,7 +550,7 @@ fn vms_stopped(sandboxd: &str, port: u16, on_node: &[Option<String>]) -> bool {
 /// stopped.
 fn stopped(
     spares: &[SpareHandle],
-    running: &HashMap<&str, HashSet<String>>,
+    running: &HashMap<&str, Arc<HashSet<String>>>,
 ) -> Result<Vec<String>> {
     let mut stopped = Vec::new();
     for spare in spares {

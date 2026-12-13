@@ -200,6 +200,44 @@ async fn resolving_an_existing_host_marks_the_request_warm() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_unreached_host_confirmed_gone_hands_its_actor_to_a_new_host() -> Result<()> {
+    let fixture = Fixture::start(vec![(
+        StatusCode::OK,
+        json!({"type":"completed", "result":7}),
+    )])
+    .await?;
+    let spec = fixture
+        .service
+        .registry
+        .launch_spec("default")
+        .await?
+        .unwrap();
+    let dead = HostId::new(format!("host.v3.{}.dead", spec.host_config_key()));
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let route = format!("http://{}", closed.local_addr()?);
+    drop(closed);
+    fixture.placements.set_owner(
+        &chat_room().storage_key(),
+        HostLease {
+            route,
+            ..test_lease(&dead)
+        },
+        "north-america-east",
+    )?;
+    let reply: Value = fixture
+        .call(
+            "api-key",
+            json!({"requestId":"after-crash", "method":"clear", "args":[]}),
+        )
+        .await?
+        .json()
+        .await?;
+    assert_eq!(reply["outcome"], json!({"type":"completed", "result":7}));
+    assert_eq!(*fixture.host.forgotten.lock().unwrap(), [dead]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn combined_invocation_authenticates_and_validates_requests() -> Result<()> {
     let fixture = Fixture::start(vec![(
         StatusCode::OK,
@@ -589,6 +627,7 @@ impl Fixture {
             replies: Mutex::new(replies.into()),
             calls: AtomicUsize::new(0),
             requests: Mutex::new(vec![]),
+            forgotten: Mutex::new(vec![]),
         });
         let host_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let host_origin = format!("http://{}", host_listener.local_addr()?);
@@ -810,6 +849,7 @@ struct HostFixture {
     replies: Mutex<VecDeque<(StatusCode, Value)>>,
     calls: AtomicUsize,
     requests: Mutex<Vec<(String, Value)>>,
+    forgotten: Mutex<Vec<HostId>>,
 }
 
 async fn host_invoke(
@@ -928,7 +968,31 @@ impl HostProvisioner for InvocationProvisioner {
         };
         Ok((lease, owner_epoch, initial_reply.map(Into::into)))
     }
+    /// Every sandbox counts as gone, as if its sandboxd's inventory no longer listed it.
+    async fn forget_if_stopped(&self, host: &HostId) {
+        self.host.forgotten.lock().unwrap().push(host.clone());
+        let actor = chat_room();
+        let key = actor.storage_key();
+        if let Ok(Some(owner)) = self.placements.ownerships.get_owner(&key).await
+            && owner.lease.id == *host
+        {
+            let session = &owner.lease.session_id;
+            let released = self
+                .placements
+                .ownerships
+                .release(&actor, host, session, None);
+            released.await.unwrap();
+        }
+    }
     async fn terminate_hosts(&self, _: &HostLaunchSpec, _: &[String]) -> Result<HostTermination> {
         anyhow::bail!("unexpected termination")
+    }
+}
+
+fn chat_room() -> ActorKey {
+    ActorKey {
+        project_id: "default".into(),
+        actor_name: "ChatRoom".into(),
+        actor_id: "one".into(),
     }
 }

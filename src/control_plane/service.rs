@@ -485,6 +485,12 @@ impl ControlPlaneService {
             .is_some())
     }
 
+    /// Lets the next resolve claim the actor of a host that could not be reached, once its
+    /// sandbox is confirmed gone, instead of waiting for its lease to expire.
+    pub(super) async fn forget_unreached_host(&self, host: &HostId) {
+        self.provisioner.forget_if_stopped(host).await;
+    }
+
     fn issue_actor_target(
         &self,
         actor: &ActorKey,
@@ -1445,6 +1451,9 @@ pub(crate) trait HostProvisioner: Send + Sync {
         None
     }
 
+    /// Ends the leases of `host` and its node's other hosts if their sandboxes are confirmed gone.
+    async fn forget_if_stopped(&self, _host: &HostId) {}
+
     async fn ensure_actor_host(
         &self,
         spec: &HostLaunchSpec,
@@ -1632,6 +1641,15 @@ impl HostProvisioner for SandboxHostProvisioner {
             .inspect_err(|error| tracing::warn!(%error, "host node lookup failed"))
             .ok()
             .flatten()
+    }
+
+    async fn forget_if_stopped(&self, host: &HostId) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        if let Err(error) = pool.forget_if_stopped(host.as_str()).await {
+            tracing::warn!(error = %format!("{error:#}"), host = host.as_str(), "unreached host's sandbox not inspected");
+        }
     }
 
     async fn ensure_actor_host(

@@ -8,6 +8,22 @@ impl SparePool {
             "SELECT name, handle FROM durable_actors_spares WHERE status IN ('ready', 'active') AND kind = $1",
             &[&self.config.kind.as_str()],
         ).await?;
+        self.forget_stopped_among(&rows).await
+    }
+
+    /// Releases the leases of `host` and the other hosts on its node once the provider confirms
+    /// their sandboxes stopped, without waiting for the next sweep.
+    pub(crate) async fn forget_if_stopped(&self, host: &str) -> Result<()> {
+        let rows = self.store.0.connection().await?.query(
+            "WITH failed AS (SELECT handle::jsonb->>'node' AS node FROM durable_actors_spares WHERE host_id = $2) \
+             SELECT name, handle FROM durable_actors_spares WHERE status IN ('ready', 'active') AND kind = $1 \
+             AND (host_id = $2 OR handle::jsonb->>'node' IN (SELECT node FROM failed WHERE node <> ''))",
+            &[&self.config.kind.as_str(), &host],
+        ).await?;
+        self.forget_stopped_among(&rows).await
+    }
+
+    async fn forget_stopped_among(&self, rows: &[tokio_postgres::Row]) -> Result<()> {
         let spares = rows.iter().map(decode_handle).collect::<Result<Vec<_>>>()?;
         if spares.is_empty() {
             return Ok(());

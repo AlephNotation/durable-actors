@@ -325,6 +325,9 @@ async fn dispatch(
             .remove(&invocation.actor, &target.identity)
             .await;
     }
+    if result.as_ref().is_ok_and(|reply| reply.unreached) {
+        service.forget_unreached_host(&target.identity.host).await;
+    }
     result
 }
 
@@ -358,12 +361,7 @@ async fn send_invocation(
         .await;
     let response = match response {
         Ok(response) => response,
-        Err(error) if error.is_connect() => {
-            return Ok(HostReply::not_run(
-                "upstream_not_reached",
-                json!({"type":"not_executed", "reason":"upstream_not_reached"}),
-            ));
-        }
+        Err(error) if error.is_connect() => return Ok(HostReply::unreached()),
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "actor invocation failed after dispatch");
             return Err(outcome_unknown());
@@ -388,6 +386,8 @@ async fn send_invocation(
 /// An invocation's outcome as the host's text, which the caller receives unchanged.
 pub(super) struct HostReply {
     ran: bool,
+    /// The control plane could not connect to the host.
+    unreached: bool,
     /// The failure code, or why the invocation did not run.
     failure: Option<String>,
     text: JsonPayload,
@@ -397,8 +397,19 @@ impl HostReply {
     fn not_run(failure: &str, reply: Value) -> Self {
         Self {
             ran: false,
+            unreached: false,
             failure: Some(failure.to_owned()),
             text: reply.into(),
+        }
+    }
+
+    fn unreached() -> Self {
+        Self {
+            unreached: true,
+            ..Self::not_run(
+                "upstream_not_reached",
+                json!({"type":"not_executed", "reason":"upstream_not_reached"}),
+            )
         }
     }
 
@@ -416,6 +427,7 @@ impl HostReply {
             let chunks = response.bytes_stream().map(|chunk| Ok(chunk?));
             return Ok(Self {
                 ran: true,
+                unreached: false,
                 failure: None,
                 text: JsonStream::new(chunks, len).into(),
             });
@@ -448,6 +460,7 @@ impl HostReply {
         };
         Ok(Self {
             ran,
+            unreached: false,
             failure: head.code.or(head.reason),
             text: text.into(),
         })

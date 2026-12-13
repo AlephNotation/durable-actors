@@ -92,7 +92,10 @@ fn only_a_vm_missing_from_its_daemons_inventory_stopped() -> Result<()> {
         vm("a:7200", "do-actor-dead"),
         vm("gone:7200", "do-actor-unknown"),
     ];
-    let running = HashMap::from([("a:7200", HashSet::from(["do-actor-live".to_owned()]))]);
+    let running = HashMap::from([(
+        "a:7200",
+        Arc::new(HashSet::from(["do-actor-live".to_owned()])),
+    )]);
     assert_eq!(stopped(&spares, &running)?, ["a:7200/do-actor-dead"]);
     Ok(())
 }
