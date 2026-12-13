@@ -1165,6 +1165,7 @@ dependencies = [
  "uuid",
  "vsock",
  "walkdir",
+ "xxhash-rust",
  "yawc",
  "zstd",
 ]

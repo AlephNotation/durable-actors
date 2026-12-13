@@ -232,7 +232,7 @@ impl Engine {
         }
         let pending = std::mem::take(self.pending.get_mut());
         if committed && let Ok(mut recent) = self.recent.lock() {
-            pending.into_iter().for_each(|request| recent.push(request));
+            pending.iter().for_each(|request| recent.push(request));
         }
     }
 

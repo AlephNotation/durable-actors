@@ -707,7 +707,7 @@ async fn request_ids_commit_with_their_writes_and_survive_a_reopen() -> Result<(
     assert!(!reopened.completed("request-43"));
     assert!(reopened.completed("request-44"));
     assert!(reopened.completed("request-299"));
-    let Err(error) = select(&reopened, "SELECT count(*) FROM __terse_requests").await else {
+    let Err(error) = select(&reopened, "SELECT count(*) FROM __terse_recent_requests").await else {
         anyhow::bail!("actors read the runtime's request table");
     };
     assert!(format!("{error:#}").contains(RESERVED));

@@ -13,7 +13,7 @@ import { FieldsView } from "./fieldsView.js"
 import { SqlEditor, type SqlSchema, formatSql } from "./sqlEditor.js"
 
 const schemaSql = `SELECT m.name, m.type, p.name FROM sqlite_schema m JOIN pragma_table_info(m.name) p
-WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND m.name NOT LIKE '\\_litestream\\_%' ESCAPE '\\' AND m.name <> '__terse_requests'
+WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND m.name NOT LIKE '\\_litestream\\_%' ESCAPE '\\' AND m.name NOT IN ('__terse_requests', '__terse_recent_requests')
 ORDER BY m.name, p.cid`
 
 type Actor = { actorName: string; actorId: string }
