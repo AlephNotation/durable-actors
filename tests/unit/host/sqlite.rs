@@ -704,8 +704,8 @@ async fn request_ids_commit_with_their_writes_and_survive_a_reopen() -> Result<(
     assert!(!database.completed("rolled-back"));
     drop(database);
     let reopened = SqliteDatabase::open(directory.path().join("actor.sqlite")).await?;
-    assert!(!reopened.completed("request-43"));
-    assert!(reopened.completed("request-44"));
+    assert!(!reopened.completed("request-235"));
+    assert!(reopened.completed("request-236"));
     assert!(reopened.completed("request-299"));
     let Err(error) = select(&reopened, "SELECT count(*) FROM __terse_recent_requests").await else {
         anyhow::bail!("actors read the runtime's request table");

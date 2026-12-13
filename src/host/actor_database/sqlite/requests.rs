@@ -6,7 +6,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::VecDeque;
 
-const WINDOW: usize = 256;
+const WINDOW: usize = 64;
 const MAX_KEPT_RESULT: usize = 64 << 10;
 const MAX_KEPT_BYTES: usize = 1 << 20;
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS __terse_recent_requests (hash INTEGER NOT NULL)";
