@@ -376,6 +376,11 @@ async fn control_plane_routes(
     // Every replica watches the same pods, so only the pool manager reports their kills.
     let provider =
         sandbox_provider(&config.sandbox_provider, connections, None, secrets, None).await?;
+    let abandoned_leases = matches!(
+        config.sandbox_provider.backend,
+        SandboxBackend::Firecracker(_)
+    )
+    .then(|| ownerships.clone() as Arc<dyn crate::host_leases::AbandonedLeases>);
     let mut provisioner = sandbox_provisioner(
         config.sandbox_provider,
         provider,
@@ -384,6 +389,7 @@ async fn control_plane_routes(
         database.clone(),
         stop.clone(),
         claims,
+        abandoned_leases,
     );
     if let Some(admission) = admission {
         provisioner = provisioner.with_actor_admission(admission.clone());
@@ -541,6 +547,7 @@ fn sandbox_provisioner(
     database: PostgresDatabase,
     stop: tokio_util::sync::CancellationToken,
     claims: Arc<dyn PlatformEvents<crate::platform_events::sandboxes::SandboxClaim>>,
+    abandoned_leases: Option<Arc<dyn crate::host_leases::AbandonedLeases>>,
 ) -> super::service::SandboxHostProvisioner {
     let pool = crate::sandbox::pool::SparePool::with_runtime_images(
         database,
@@ -548,7 +555,7 @@ fn sandbox_provisioner(
         config.pool,
         Some(config.runtime_images.clone()),
         claims,
-        None,
+        abandoned_leases,
     );
     pool.start(stop);
     super::service::SandboxHostProvisioner::new(
