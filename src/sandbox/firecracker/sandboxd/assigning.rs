@@ -164,7 +164,7 @@ async fn deliver(
         .post(format!("{}/assign", spare.control_route))
         .bearer_auth(&spare.control_token)
         .json(&assignment);
-    // An operation's call runs inside the assignment, with no time limit like any other call.
+    // An operation's call runs inside the assignment, which the host ends at the call's time limit.
     if assignment.operation.is_none() {
         request = request.timeout(ASSIGNMENT_TIMEOUT);
     }

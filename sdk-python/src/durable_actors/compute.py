@@ -28,7 +28,8 @@ class ComputeOptions(BaseModel):
 
     cpu and memory_mib are requests in cores and MiB; cpu_limit and memory_limit_mib
     cap them and must be at least the request. An unset limit inherits the server
-    default, which may be no CPU cap. idle_timeout_ms is in milliseconds. regions
+    default, which may be no CPU cap. idle_timeout_ms and request_timeout_ms are in
+    milliseconds; request_timeout_ms limits each call, WebSocket event and alarm. regions
     limits placement without expressing priority; existing actors retain their
     saved region.
     """
@@ -44,6 +45,9 @@ class ComputeOptions(BaseModel):
     )
     idle_timeout_ms: int | None = Field(
         default=None, ge=1, le=86400000, serialization_alias="idleTimeoutMs"
+    )
+    request_timeout_ms: int | None = Field(
+        default=None, ge=1000, le=900000, serialization_alias="requestTimeoutMs"
     )
     regions: list[ComputeRegion] | None = Field(default=None, min_length=1, max_length=7)
 
@@ -79,13 +83,15 @@ def compute(
     memory_mib: int | None = None,
     memory_limit_mib: int | None = None,
     idle_timeout_ms: int | None = None,
+    request_timeout_ms: int | None = None,
     regions: list[ComputeRegion] | None = None,
 ) -> Callable[[type[A]], type[A]]:
     """Configure an actor class while preserving its type and method signatures.
 
     cpu and cpu_limit accept 0.1–64 cores in 0.001 increments; memory_mib and
     memory_limit_mib accept 128–262144; the server may allow a narrower range.
-    A request must not exceed its limit. idle_timeout_ms accepts 1–86400000.
+    A request must not exceed its limit. idle_timeout_ms accepts 1–86400000;
+    request_timeout_ms accepts 1000–900000 (the default).
     regions must be nonempty and unique. Use once per actor class. Unspecified
     values inherit deployment defaults.
     """
@@ -95,6 +101,7 @@ def compute(
         memory_mib=memory_mib,
         memory_limit_mib=memory_limit_mib,
         idle_timeout_ms=idle_timeout_ms,
+        request_timeout_ms=request_timeout_ms,
         regions=regions,
     )
 

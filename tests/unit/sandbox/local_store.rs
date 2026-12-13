@@ -85,6 +85,7 @@ fn request(id: &str) -> EnsureHostRequest {
         actor_entrypoint: None,
         secret_refs: vec![],
         host_idle_timeout_ms: 300_000,
+        host_request_timeout_ms: None,
     }
 }
 

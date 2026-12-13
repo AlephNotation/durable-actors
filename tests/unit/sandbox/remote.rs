@@ -156,6 +156,7 @@ fn request() -> Result<EnsureHostRequest> {
         actor_entrypoint: Some("/customer/actors.mjs".into()),
         secret_refs: vec!["customer".into()],
         host_idle_timeout_ms: 10000,
+        host_request_timeout_ms: None,
     })
 }
 

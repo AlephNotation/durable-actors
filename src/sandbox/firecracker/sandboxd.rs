@@ -205,7 +205,8 @@ impl assigning::Starter for Arc<Vms> {
 #[derive(Clone, Copy)]
 struct Received(std::time::Instant);
 
-/// Its keep-alive pings notice a host that is gone while its call, which has no time limit, runs.
+/// No total timeout: the host ends a call at its time limit, and keep-alive pings notice a host
+/// that is gone while a call runs.
 fn hosts() -> Result<reqwest::Client> {
     Ok(crate::sandbox::connections::HostConnections::new()?.client)
 }

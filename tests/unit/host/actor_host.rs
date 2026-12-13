@@ -43,6 +43,8 @@ mod rows;
 mod sqlite;
 use sqlite::{exec, fields, persist_fields, replication, write_fields};
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
+
 fn counter() -> ActorKey {
     ActorKey {
         project_id: "default".into(),
@@ -60,7 +62,14 @@ fn create_host(
     replication: Arc<dyn crate::litestream::Replicator>,
 ) -> ActorHost {
     let database = HostDatabase::new(endpoint.clone(), storage, writer, replication, None);
-    ActorHost::new(endpoint, counter(), executor, database, publisher)
+    ActorHost::new(
+        endpoint,
+        counter(),
+        executor,
+        database,
+        publisher,
+        REQUEST_TIMEOUT,
+    )
 }
 
 type RestoredDatabase = (Value, Vec<Vec<SqlValue>>);
@@ -802,6 +811,72 @@ async fn application_errors_preserve_the_worker_and_committed_state() -> Result<
     }
     assert_eq!(invoke(&host, "after-failure").await?, completed(2));
     host.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_call_past_its_time_limit_fails_and_stops_the_host_without_committing() -> Result<()> {
+    struct HangingExecutor;
+
+    #[async_trait]
+    impl ActorExecutor for HangingExecutor {
+        fn supports(&self, _: &str) -> bool {
+            true
+        }
+
+        async fn invoke(
+            &self,
+            _: ActorMethodInvocation,
+            database: Arc<dyn ActorDatabase>,
+        ) -> Result<ActorMethodOutcome> {
+            persist_fields(&*database, json!({"count": 999}), false).await?;
+            std::future::pending().await
+        }
+
+        async fn evict(&self, _: bool, _: Arc<dyn ActorDatabase>) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    let endpoint = HostEndpoint {
+        id: super::super::HostId::new("host-1"),
+        route: "http://host.invalid/".into(),
+    };
+    let state = Arc::new(FakeStateTransport::default());
+    let authority = Arc::new(FakeAuthority {
+        persisted: Some(state.clone()),
+        ..Default::default()
+    });
+    let database = HostDatabase::new(
+        endpoint.clone(),
+        authority,
+        state.clone(),
+        replication().await,
+        None,
+    );
+    let host = ActorHost::new(
+        endpoint,
+        counter(),
+        Arc::new(HangingExecutor),
+        database,
+        Arc::new(EmptySocketPublisher),
+        Duration::from_millis(50),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), invoke(&host, "hang")).await??;
+    assert!(
+        matches!(result, ActorExecutionResult::Failed { failure } if failure.code == "timed_out")
+    );
+    let mut status = host.status();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        status.wait_for(|status| status.phase == ActorPhase::Stopped),
+    )
+    .await??;
+    assert_eq!(
+        invoke(&host, "next").await?,
+        ActorExecutionResult::HostUnavailable
+    );
+    assert!(state.writes.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -1730,6 +1805,7 @@ async fn early_database_preparation_restores_once_without_hydrating_customer_cod
         executor.clone(),
         database,
         Arc::new(EmptySocketPublisher),
+        REQUEST_TIMEOUT,
     );
     assert_eq!(host.activate().await?.state_version, 3);
     host.activate().await?;
@@ -2779,6 +2855,7 @@ async fn background_database_writes_outlive_invocations() -> Result<()> {
         }),
         database,
         Arc::new(EmptySocketPublisher),
+        REQUEST_TIMEOUT,
     );
     assert_eq!(invoke(&host, "request-1").await?, completed(1));
     persist_fields(&*background, json!({"count": 5}), true).await?;
@@ -2840,6 +2917,7 @@ async fn background_database_follows_the_owner_epoch_across_activations() -> Res
         Arc::new(Executor),
         database,
         Arc::new(EmptySocketPublisher),
+        REQUEST_TIMEOUT,
     );
     let call = |method: &'static str, owner_epoch: u64| {
         host.invoke_actor(

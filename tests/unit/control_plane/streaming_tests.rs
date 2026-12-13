@@ -686,6 +686,7 @@ impl Stack {
             connection.executor(),
             database.clone(),
             local_sockets.clone(),
+            Duration::from_secs(900),
         ));
         connection
             .mark_ready(

@@ -112,6 +112,7 @@ impl ActorHost {
         executor: Arc<dyn ActorExecutor>,
         database: Arc<HostDatabase>,
         publisher: Arc<dyn ActorSocketPublisher>,
+        request_timeout: Duration,
     ) -> Self {
         let (status, observed) = watch::channel(ActorStatus::default());
         let (mailbox, requests) = mpsc::unbounded_channel();
@@ -123,6 +124,7 @@ impl ActorHost {
             executor,
             database,
             publisher,
+            request_timeout,
             status,
             requests,
             pending: VecDeque::new(),
@@ -300,6 +302,7 @@ struct Actor {
     executor: Arc<dyn ActorExecutor>,
     database: Arc<HostDatabase>,
     publisher: Arc<dyn ActorSocketPublisher>,
+    request_timeout: Duration,
     status: watch::Sender<ActorStatus>,
     requests: mpsc::UnboundedReceiver<ActorMessage>,
     admission: Option<watch::Receiver<()>>,
@@ -404,6 +407,7 @@ impl Actor {
                 self.executor.clone(),
                 self.database.clone(),
                 self.publisher.clone(),
+                self.request_timeout,
             )
             .boxed(),
         );
@@ -426,6 +430,11 @@ impl Actor {
             Recovery::Reset => {
                 self.evict(false).await;
                 let _ = self.database.reset().await;
+            }
+            Recovery::Replace => {
+                let _ = self.database.reset().await;
+                self.finish(request, result);
+                return false;
             }
             Recovery::Stop => {
                 self.evict(false).await;
@@ -453,6 +462,9 @@ impl Actor {
     }
 
     fn recovery(&self, completion: &Completion) -> Recovery {
+        if matches!(completion.recovery, Recovery::Replace) {
+            return Recovery::Replace;
+        }
         let unexpected = completion.executed
             && self.interleaved
             && !completion.interleaved
@@ -605,6 +617,9 @@ enum Recovery {
     Evict,
     Reset,
     Stop,
+    /// The executor may be spinning and never answer an eviction, so the host stops instead and
+    /// the next call starts a new one.
+    Replace,
 }
 
 async fn run_request(
@@ -613,6 +628,7 @@ async fn run_request(
     executor: Arc<dyn ActorExecutor>,
     database: Arc<HostDatabase>,
     publisher: Arc<dyn ActorSocketPublisher>,
+    limit: Duration,
 ) -> Completion {
     if matches!(request.operation, ActorOperation::Activate { .. }) {
         let ActorOperation::Activate { actor, reply } = request.operation else {
@@ -664,7 +680,11 @@ async fn run_request(
         .await;
     let outcome = match prepared {
         Ok(PreparedInvocation::Execute) => {
-            execute(&*executor, &request.operation, scope.clone()).await
+            let execution = execute(&*executor, &request.operation, scope.clone());
+            match tokio::time::timeout(limit, execution).await {
+                Ok(outcome) => outcome,
+                Err(_) => return timed_out(id, request, limit),
+            }
         }
         Ok(PreparedInvocation::Completed(result)) => {
             request.tracker.state_version(database.state_version());
@@ -710,6 +730,28 @@ async fn run_request(
         interleaved,
         recovery,
         failure_code,
+        executed: true,
+    }
+}
+
+fn timed_out(id: u64, request: ActorRequest, limit: Duration) -> Completion {
+    let limit_ms = limit.as_millis();
+    warn!(
+        event = "actor_call_timed_out",
+        method = %request.operation.invocation().method,
+        limit_ms,
+        "actor call ran past its time limit"
+    );
+    Completion {
+        id,
+        request,
+        result: Ok(failed(
+            TIMED_OUT,
+            format!("the call did not finish within its {limit_ms} ms limit"),
+        )),
+        interleaved: false,
+        recovery: Recovery::Replace,
+        failure_code: Some(TIMED_OUT.into()),
         executed: true,
     }
 }
@@ -910,6 +952,7 @@ fn complete_with_state(
     Ok(ActorExecutionResult::Completed { result, effects })
 }
 
+const TIMED_OUT: &str = "timed_out";
 const SQLITE_OUT_OF_MEMORY: &str = "the actor's SQL query ran out of memory";
 
 fn failed(code: &str, message: impl Into<String>) -> ActorExecutionResult {

@@ -411,6 +411,7 @@ async fn prepare_actor_host(
         executor,
         database.clone(),
         sockets.clone(),
+        config.request_timeout,
     );
     if let Some(telemetry) = &telemetry {
         host = host.with_traces(telemetry.tracer());

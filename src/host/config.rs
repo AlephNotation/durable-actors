@@ -13,6 +13,7 @@ use crate::{
 
 const DEFAULT_HOST_IDLE_TIMEOUT_MS: u64 = 10_000;
 const MAX_IDLE_TIMEOUT_MS: u64 = 86_400_000;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 900_000;
 
 pub(super) struct ActorHostConfig {
     pub identity: HostIdentity,
@@ -21,6 +22,7 @@ pub(super) struct ActorHostConfig {
     pub network: HostNetwork,
     pub lease: LeaseTiming,
     pub idle_timeout: Duration,
+    pub request_timeout: Duration,
     pub resources: crate::sandbox::ResourceLimits,
     pub storage: HostStorageConfig,
     pub assignment: ActorAssignment,
@@ -41,6 +43,7 @@ impl ActorHostConfig {
             network: HostNetwork::from_lookup(&mut get)?,
             lease: LeaseTiming::from_lookup(&mut get)?,
             idle_timeout: Duration::from_millis(host_idle_timeout_ms(&mut get)?),
+            request_timeout: request_timeout(&mut get)?,
             storage: serde_json::from_str(
                 &get("DURABLE_ACTORS_RUNTIME_CONFIG")
                     .context("host storage configuration missing")?,
@@ -246,6 +249,19 @@ pub(crate) fn host_idle_timeout_ms(get: &mut impl FnMut(&str) -> Option<String>)
         "DURABLE_ACTORS_HOST_IDLE_TIMEOUT_MS is too large"
     );
     Ok(timeout.as_millis() as u64)
+}
+
+fn request_timeout(get: &mut impl FnMut(&str) -> Option<String>) -> Result<Duration> {
+    let timeout = duration_ms(
+        get,
+        "DURABLE_ACTORS_HOST_REQUEST_TIMEOUT_MS",
+        MAX_REQUEST_TIMEOUT_MS,
+    )?;
+    ensure!(
+        timeout.as_millis() <= u128::from(MAX_REQUEST_TIMEOUT_MS),
+        "DURABLE_ACTORS_HOST_REQUEST_TIMEOUT_MS is too large"
+    );
+    Ok(timeout)
 }
 
 fn required(get: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Result<String> {

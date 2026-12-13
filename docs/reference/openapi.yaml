@@ -1423,6 +1423,7 @@ components:
                 memoryMiB: { type: integer, minimum: 128, maximum: 262144, description: Memory request in MiB. The server may allow a narrower range. }
                 memoryLimitMiB: { type: integer, minimum: 128, maximum: 262144, description: Memory cap in MiB; at least memoryMiB. Omitted inherits the server default, raised to memoryMiB. }
                 idleTimeoutMs: { type: integer, minimum: 1, maximum: 86400000 }
+                requestTimeoutMs: { type: integer, minimum: 1000, maximum: 900000, description: Time limit in ms for each call, WebSocket event and alarm. Defaults to 900000. }
                 regions:
                     type: array
                     minItems: 1
@@ -1533,7 +1534,7 @@ components:
                   properties:
                       metadata: { $ref: "#/components/schemas/ActorInvocationMetadata" }
                       type: { const: failed }
-                      code: { type: string, minLength: 1, description: "Includes actor_error, out_of_memory, unavailable and outcome_unknown." }
+                      code: { type: string, minLength: 1, description: "Includes actor_error, out_of_memory, timed_out, unavailable and outcome_unknown." }
                       message: { type: string }
                       details: { $ref: "#/components/schemas/ActorStartFailure" }
                 - type: object

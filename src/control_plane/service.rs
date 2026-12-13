@@ -2057,6 +2057,7 @@ impl SandboxHostProvisioner {
             host_idle_timeout_ms: options
                 .idle_timeout_ms
                 .unwrap_or(self.runtime.host_idle_timeout_ms),
+            host_request_timeout_ms: options.request_timeout_ms,
         })
     }
 }

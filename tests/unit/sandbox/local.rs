@@ -349,6 +349,7 @@ impl LocalFixture {
             actor_entrypoint: None,
             secret_refs: vec![],
             host_idle_timeout_ms: 300_000,
+            host_request_timeout_ms: None,
         }
     }
 
@@ -456,6 +457,7 @@ async fn shutdown_rejects_new_hosts_before_starting_a_process() -> Result<()> {
         actor_entrypoint: None,
         secret_refs: vec![],
         host_idle_timeout_ms: 300_000,
+        host_request_timeout_ms: None,
     };
     assert_eq!(
         host_environment(&request, &directory).get("DURABLE_ACTORS_LOG_MODE"),

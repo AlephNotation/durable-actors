@@ -194,6 +194,8 @@ pub(crate) struct SandboxOptions {
     pub regions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
 }
 
 impl SandboxOptions {
@@ -282,6 +284,12 @@ impl SandboxOptions {
             ensure!(
                 (1..=86400000).contains(&timeout),
                 "sandbox idle timeout must be 1–86400000 ms"
+            );
+        }
+        if let Some(timeout) = self.request_timeout_ms {
+            ensure!(
+                (1000..=900000).contains(&timeout),
+                "sandbox request timeout must be 1000–900000 ms"
             );
         }
         if let Some(regions) = &self.regions {

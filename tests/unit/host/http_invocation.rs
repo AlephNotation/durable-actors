@@ -290,6 +290,7 @@ impl HttpHost {
                 }),
                 database.clone(),
                 sockets.clone(),
+                Duration::from_secs(900),
             )
             .with_traces(tracer),
         );

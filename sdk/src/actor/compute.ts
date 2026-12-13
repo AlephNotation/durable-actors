@@ -22,6 +22,7 @@ const computeOptionsSchema = z
         memoryMiB: memoryMiB.optional(),
         memoryLimitMiB: memoryMiB.optional(),
         idleTimeoutMs: z.number().int().min(1).max(86400000).optional(),
+        requestTimeoutMs: z.number().int().min(1000).max(900000).optional(),
         regions: z
             .array(computeRegion)
             .min(1)
@@ -51,6 +52,8 @@ interface ComputeOptions {
     readonly memoryLimitMiB?: number
     /** Inactivity before eviction, from 1 to 86400000 ms. Inherits the server default (normally 10000). */
     readonly idleTimeoutMs?: number
+    /** Time limit for each call, WebSocket event and alarm, from 1000 to 900000 ms (the default). */
+    readonly requestTimeoutMs?: number
     /** Allowed compute regions, without priority order. Existing actors remain in their saved region. */
     readonly regions?: readonly ComputeRegion[]
 }

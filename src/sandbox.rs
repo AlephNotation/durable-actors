@@ -152,6 +152,8 @@ pub struct EnsureHostRequest {
     /// The revision of the project's secret set: it changes when the secrets do.
     pub secret_refs: Vec<String>,
     pub host_idle_timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_request_timeout_ms: Option<u64>,
 }
 
 /// Signs a host's token naming its slot, the scratch volume of its pod, which the node cache finds

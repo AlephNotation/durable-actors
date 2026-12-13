@@ -11,7 +11,13 @@ from durable_actors.contract import public_contract
 def test_compute_options_preserve_actor_types_and_publish_runtime_overrides(tmp_path):
     from durable_actors import compute
 
-    @compute(cpu=2, memory_mib=2048, idle_timeout_ms=60000, regions=["canada"])
+    @compute(
+        cpu=2,
+        memory_mib=2048,
+        idle_timeout_ms=60000,
+        request_timeout_ms=30000,
+        regions=["canada"],
+    )
     class Agent(Actor):
         count: int = persisted(0)
 
@@ -24,6 +30,7 @@ def test_compute_options_preserve_actor_types_and_publish_runtime_overrides(tmp_
         "cpu": 2,
         "memoryMiB": 2048,
         "idleTimeoutMs": 60000,
+        "requestTimeoutMs": 30000,
         "regions": ["canada"],
     }
     assert Agent().increment() == 1

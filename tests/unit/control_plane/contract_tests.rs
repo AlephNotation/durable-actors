@@ -83,6 +83,8 @@ fn malformed_or_nonportable_contracts_are_rejected() -> Result<()> {
         json!({"cpu":0}),
         json!({"memoryMiB":127}),
         json!({"idleTimeoutMs":0}),
+        json!({"requestTimeoutMs":999}),
+        json!({"requestTimeoutMs":900001}),
         json!({"regions":["unknown"]}),
         json!({"regions":["canada","canada"]}),
     ] {

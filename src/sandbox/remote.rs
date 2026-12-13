@@ -431,6 +431,12 @@ fn assignment_environment(
     if let Some(claim) = &request.ownership_claim {
         environment.insert("DURABLE_ACTORS_OWNERSHIP_CLAIM".into(), claim.clone());
     }
+    if let Some(timeout) = request.host_request_timeout_ms {
+        environment.insert(
+            "DURABLE_ACTORS_HOST_REQUEST_TIMEOUT_MS".into(),
+            timeout.to_string(),
+        );
+    }
     if let Some(spare) = spare {
         environment.insert("DURABLE_ACTORS_HOST_ROUTE".into(), spare.route.clone());
     }
@@ -556,8 +562,8 @@ impl HostAssignment for HttpAssignment {
                 secrets,
                 operation,
             });
-        // An operation's call runs inside the assignment and may take as long as a call to a
-        // ready host, which has no time limit either: keep-alive pings notice a sandbox that is gone.
+        // An operation's call runs inside the assignment, which the host ends at the call's time
+        // limit like a call to a ready host: keep-alive pings notice a sandbox that is gone.
         if !has_operation {
             request = request.timeout(assignment::ASSIGNMENT_TIMEOUT);
         }

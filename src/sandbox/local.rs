@@ -527,6 +527,12 @@ fn host_environment(request: &EnsureHostRequest, directory: &TempDir) -> HashMap
     if let Some(entrypoint) = &request.actor_entrypoint {
         environment.insert("DURABLE_ACTORS_ENTRYPOINT".into(), entrypoint.clone());
     }
+    if let Some(timeout) = request.host_request_timeout_ms {
+        environment.insert(
+            "DURABLE_ACTORS_HOST_REQUEST_TIMEOUT_MS".into(),
+            timeout.to_string(),
+        );
+    }
     environment
 }
 

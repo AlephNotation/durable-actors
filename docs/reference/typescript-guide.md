@@ -513,6 +513,8 @@ export class BankAccount extends Actor {
 
 `cpu` and `memoryMiB` are requests; `cpuLimit` and `memoryLimitMiB` cap them and must be at least the request. An omitted limit inherits the server default, which may leave CPU uncapped, and is raised to fit your request. The server rejects deployments outside its configured range. In a Firecracker microVM, an actor that uses more memory than its limit is stopped: the call in flight fails with the code `out_of_memory`, and the next call starts the actor again from its saved state. Actors without `@Compute` resources start on prewarmed sandboxes, as do sizes the server keeps a spare tier for; other sizes start a new sandbox.
 
+`requestTimeoutMs` limits each call, WebSocket event and alarm, from 1000 to 900000 ms (the default). A call past its limit fails with the code `timed_out`, and the next call starts the actor again from its saved state.
+
 
 ## Using Unchecked<> 
 

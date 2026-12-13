@@ -19,7 +19,8 @@ pub(super) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const MAX_IN_FLIGHT: usize = 100;
 pub(super) const MAX_RETRIES: u32 = 6;
 pub(super) const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
-pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+// The host fails a delivery at its 15-minute call limit; the extra minute covers waking the actor.
+pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 pub(super) const CLAIM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) const QUEUED_TIMEOUT: Duration = Duration::from_secs(90);
 pub(super) const ALARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
