@@ -122,7 +122,7 @@ async fn connect(
         }
     };
     let connections = gateway.connections.clone();
-    if !connections.accepts_sockets {
+    if !connections.accepting() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let generation = connections
@@ -132,7 +132,7 @@ async fn connect(
         registry: connections.registry.clone(),
         dispatcher: backend.dispatcher(connections.clone(), generation),
         events: connections.events.clone(),
-        stop: connections.stop.clone(),
+        stop: connections.closing.clone(),
     };
     let (mut response, socket) = upgrade
         .upgrade(socket_options())
@@ -143,7 +143,7 @@ async fn connect(
             HeaderValue::from_static(SESSION_PROTOCOL),
         );
     }
-    tokio::spawn(async move {
+    connections.sockets.clone().spawn(async move {
         let Ok(mut socket) = socket.await else {
             return;
         };

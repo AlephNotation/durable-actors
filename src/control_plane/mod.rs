@@ -12,6 +12,7 @@ mod discovery;
 mod event_history;
 mod event_topic;
 mod gateway;
+mod held_sockets;
 mod inspection;
 #[cfg(test)]
 #[path = "../../tests/unit/control_plane/inspection_tests.rs"]

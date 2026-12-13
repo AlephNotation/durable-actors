@@ -1,11 +1,14 @@
 use super::{
+    held_sockets::SocketDisconnects,
     public_api::PublicApiState,
     service::{ActorTarget, ControlPlaneService},
     socket_bus::SocketBus,
 };
 use crate::request_tracking::HostState;
 use crate::{
-    actor::{ActorKey, ActorSocketEffect, ActorSocketInvocation},
+    actor::{
+        ActorKey, ActorSocketConnection, ActorSocketEffect, ActorSocketEvent, ActorSocketInvocation,
+    },
     platform_events::{
         PlatformEvents,
         sockets::{ALIVE_INTERVAL, SocketEvent},
@@ -19,9 +22,12 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+/// Long enough for a closing socket's handler and `onDisconnect`, within the pod's grace period.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) use crate::sockets::operations::{SocketOperation, SocketOperationReply};
 #[derive(Serialize, Deserialize)]
@@ -52,6 +58,9 @@ pub(crate) enum SocketEventReply {
 pub(super) struct SocketGateway {
     pub registry: SocketRegistry,
     pub stop: CancellationToken,
+    /// Closes the sockets here while their events still reach actors.
+    pub(super) closing: CancellationToken,
+    pub(super) sockets: TaskTracker,
     pub(super) bus: Arc<dyn SocketBus>,
     pub(super) accepts_sockets: bool,
     pub(super) http: reqwest::Client,
@@ -77,10 +86,25 @@ impl SocketGateway {
             registry: bus.registry().clone(),
             bus,
             accepts_sockets,
+            closing: stop.child_token(),
+            sockets: TaskTracker::new(),
             stop,
             http,
             events,
         }))
+    }
+
+    pub(super) fn accepting(&self) -> bool {
+        self.accepts_sockets && !self.closing.is_cancelled()
+    }
+
+    /// Once `shutdown` fires, closes the sockets here and waits for their `onDisconnect`.
+    pub(super) async fn drain_on(&self, shutdown: impl Future<Output = ()>) -> Result<()> {
+        shutdown.await;
+        self.closing.cancel();
+        self.sockets.close();
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, self.sockets.wait()).await;
+        Ok(())
     }
 
     pub(super) fn generation(&self) -> Option<u64> {
@@ -319,10 +343,43 @@ impl SocketDispatcher for GatewaySocketDispatcher {
         self.gateway.publish(actor, effects);
         Ok(())
     }
-    fn notify(&self, admission: &SocketAdmission, event: &crate::actor::ActorSocketEvent) {
+    fn notify(&self, admission: &SocketAdmission, event: &ActorSocketEvent) {
         self.api
             .invocations
             .log_committed_socket_message(&admission.actor, event);
+    }
+    async fn hold(&self, admission: &SocketAdmission, connection: &ActorSocketConnection) {
+        self.gateway.bus.hold(&admission.actor, connection).await;
+    }
+    async fn release(&self, _: &SocketAdmission, connection_id: &str) {
+        self.gateway.bus.release(connection_id).await;
+    }
+}
+
+/// Runs the `onDisconnect` of a dead gateway's socket through this control plane.
+pub(super) struct ServiceDisconnects(pub ControlPlaneService);
+
+#[async_trait]
+impl SocketDisconnects for ServiceDisconnects {
+    async fn disconnect(&self, actor: &ActorKey, event: ActorSocketEvent) -> Result<()> {
+        let gateway = &self
+            .0
+            .gateway
+            .as_ref()
+            .context("no socket gateway")?
+            .connections;
+        let invocation = ActorSocketInvocation {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            actor: actor.clone(),
+            event,
+            connections: vec![],
+        };
+        let effects = gateway.dispatch(&self.0, None, invocation).await?;
+        crate::actor::validate_socket_effects(&effects)?;
+        if !effects.is_empty() {
+            gateway.publish(actor, effects);
+        }
+        Ok(())
     }
 }
 

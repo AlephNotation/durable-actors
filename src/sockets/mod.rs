@@ -338,12 +338,8 @@ impl SocketRegistry {
                 message,
             } => {
                 let connections = self
-                    .entries
-                    .read()
+                    .connection(actor, &connection_id)
                     .await
-                    .get(actor)
-                    .and_then(|entries| entries.get(&connection_id))
-                    .map(|entry| entry.connection.clone())
                     .into_iter()
                     .collect();
                 (
@@ -530,6 +526,19 @@ impl SocketRegistry {
                 }
             }
         }
+    }
+
+    pub(crate) async fn connection(
+        &self,
+        actor: &ActorKey,
+        connection_id: &str,
+    ) -> Option<ActorSocketConnection> {
+        self.entries
+            .read()
+            .await
+            .get(actor)
+            .and_then(|connections| connections.get(connection_id))
+            .map(|entry| entry.connection.clone())
     }
 
     async fn sender(&self, actor: &ActorKey, connection_id: &str) -> Option<SocketSender> {

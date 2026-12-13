@@ -100,7 +100,7 @@ async fn health(State(state): State<PublicApiState>) -> (StatusCode, &'static st
         .invocations
         .gateway
         .as_ref()
-        .is_some_and(|gateway| gateway.connections.stop.is_cancelled())
+        .is_some_and(|gateway| gateway.connections.closing.is_cancelled())
     {
         return (StatusCode::SERVICE_UNAVAILABLE, "socket gateway stopping");
     }

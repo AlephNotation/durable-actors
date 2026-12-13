@@ -1,3 +1,4 @@
+use super::held_sockets::HeldSockets;
 use crate::{
     actor::{ActorKey, ActorSocketConnection, ActorSocketEffect},
     sockets::SocketRegistry,
@@ -39,6 +40,10 @@ pub(super) trait SocketBus: Send + Sync {
         tag: Option<&str>,
     ) -> Result<Vec<ActorSocketConnection>>;
     async fn count(&self, actor: &ActorKey) -> Result<usize>;
+    /// Records a socket opened here, so its `onDisconnect` runs even if this gateway dies.
+    async fn hold(&self, _actor: &ActorKey, _connection: &ActorSocketConnection) {}
+    /// Call once the socket's `onDisconnect` was sent.
+    async fn release(&self, _connection_id: &str) {}
 }
 
 #[derive(Clone, Default)]
@@ -144,6 +149,7 @@ pub(super) struct RedisSocketBus {
 struct Shared {
     redis: crate::redis_client::Redis,
     stored: StoredEffects,
+    held: Arc<HeldSockets>,
     registry: SocketRegistry,
     namespace: String,
     replies: String,
@@ -230,6 +236,7 @@ impl RedisSocketBus {
     ) -> Result<Arc<dyn SocketBus>> {
         let shared = Arc::new(Shared {
             stored: StoredEffects::new(&redis, namespace)?,
+            held: Arc::new(HeldSockets::new(redis.clone(), namespace)),
             redis,
             registry: SocketRegistry::with_max_connections(max_connections),
             namespace: namespace.to_owned(),
@@ -240,6 +247,9 @@ impl RedisSocketBus {
             subscribed: Mutex::default(),
         });
         let (commands, receiver) = mpsc::unbounded_channel();
+        if accepts_sockets {
+            tokio::spawn(shared.held.clone().keep_alive(stop.clone()));
+        }
         tokio::spawn(shared.clone().listen(receiver, accepts_sockets, stop));
         Ok(Arc::new(Self {
             shared,
@@ -447,7 +457,7 @@ impl Shared {
         };
         match envelope {
             // In order, on the listener: an actor's effects apply as published.
-            Envelope::Effects { actor, effects } => self.registry.apply(&actor, effects).await,
+            Envelope::Effects { actor, effects } => self.apply(&actor, effects).await,
             Envelope::StoredEffects {
                 actor,
                 key,
@@ -495,6 +505,19 @@ impl Shared {
         }
     }
 
+    /// Applies effects to the sockets here and records those whose tags or metadata changed.
+    async fn apply(&self, actor: &ActorKey, effects: Vec<ActorSocketEffect>) {
+        let changed = relabeled(&effects);
+        self.registry.apply(actor, effects).await;
+        for connection_id in changed {
+            if let Some(connection) = self.registry.connection(actor, &connection_id).await
+                && let Err(error) = self.held.hold(actor, &connection).await
+            {
+                tracing::warn!(error = %format!("{error:#}"), "held socket was not updated");
+            }
+        }
+    }
+
     async fn receive_stored(
         &self,
         actor: &ActorKey,
@@ -507,7 +530,7 @@ impl Shared {
             return;
         }
         match self.stored.read(key, read_once(&connection_ids)).await {
-            Ok(effects) => self.registry.apply(actor, effects).await,
+            Ok(effects) => self.apply(actor, effects).await,
             Err(error) => {
                 tracing::warn!(actor = %actor.storage_key().as_str(), error = %format!("{error:#}"),
                     "stored socket effects could not be read; the sockets they were for close");
@@ -599,6 +622,17 @@ fn connection_ids(effects: &[ActorSocketEffect]) -> Option<BTreeSet<String>> {
     effects
         .iter()
         .map(|effect| effect.connection_id().map(str::to_owned))
+        .collect()
+}
+
+fn relabeled(effects: &[ActorSocketEffect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            ActorSocketEffect::SetTags { connection_id, .. }
+            | ActorSocketEffect::SetMetadata { connection_id, .. } => Some(connection_id.clone()),
+            _ => None,
+        })
         .collect()
 }
 
@@ -750,6 +784,18 @@ impl SocketBus for RedisSocketBus {
                 _ => 0,
             })
             .sum())
+    }
+
+    async fn hold(&self, actor: &ActorKey, connection: &ActorSocketConnection) {
+        if let Err(error) = self.shared.held.hold(actor, connection).await {
+            tracing::warn!(error = %format!("{error:#}"), "socket was not recorded as held");
+        }
+    }
+
+    async fn release(&self, connection_id: &str) {
+        if let Err(error) = self.shared.held.release(connection_id).await {
+            tracing::warn!(error = %format!("{error:#}"), "held socket was not released");
+        }
     }
 }
 

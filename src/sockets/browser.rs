@@ -81,6 +81,10 @@ pub(crate) trait SocketDispatcher: Send + Sync {
         Ok(())
     }
     fn notify(&self, _admission: &SocketAdmission, _event: &ActorSocketEvent) {}
+    /// Records an open socket, so its `onDisconnect` runs even if this gateway dies.
+    async fn hold(&self, _admission: &SocketAdmission, _connection: &ActorSocketConnection) {}
+    /// Called once the socket's `onDisconnect` was sent.
+    async fn release(&self, _admission: &SocketAdmission, _connection_id: &str) {}
 }
 
 #[derive(Clone)]
@@ -141,6 +145,7 @@ pub(crate) async fn run(
         }
         None => CancellationToken::new(),
     };
+    state.dispatcher.hold(&admission, &connection).await;
     state.events.record(SocketEvent::Opened {
         actor: admission.actor.clone(),
         connection_id: connection.id.clone(),
@@ -418,6 +423,7 @@ impl Session {
         if let Some(handler) = self.handler.take() {
             let _ = tokio::time::timeout(Duration::from_secs(5), handler).await;
         }
+        let connection_id = connection.id.clone();
         let event = ActorSocketEvent::Disconnect {
             connection,
             code: closed.code,
@@ -429,6 +435,10 @@ impl Session {
             dispatch(&self.state, &self.admission, event),
         )
         .await;
+        self.state
+            .dispatcher
+            .release(&self.admission, &connection_id)
+            .await;
     }
 }
 
@@ -513,7 +523,11 @@ async fn dispatch(
     admission: &SocketAdmission,
     event: ActorSocketEvent,
 ) -> Result<()> {
-    ensure!(!state.stop.is_cancelled(), "socket gateway stopping");
+    // A stopping gateway still tells actors that its sockets closed.
+    ensure!(
+        !state.stop.is_cancelled() || matches!(event, ActorSocketEvent::Disconnect { .. }),
+        "socket gateway stopping"
+    );
     state.dispatcher.ensure_authority()?;
     let (event, connections) = state.registry.prepare_event(&admission.actor, event).await;
     let invocation = ActorSocketInvocation {

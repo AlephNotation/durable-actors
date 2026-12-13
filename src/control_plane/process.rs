@@ -183,12 +183,17 @@ pub async fn serve_control_plane(
     warn_if_authentication_disabled(bind, config.api_key.as_deref());
     let stop = tokio_util::sync::CancellationToken::new();
     let _guard = stop.clone().drop_guard();
-    let routes = control_plane_routes(config, stop).await?;
+    let (routes, sockets) = control_plane_routes(config, stop).await?;
     info!(bind = %bind, "durable-actors control plane is ready");
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .context("bind durable-actors control plane")?;
-    serve_routes(listener, routes, shutdown).await
+    let shutdown = futures_util::FutureExt::shared(shutdown);
+    tokio::try_join!(
+        serve_routes(listener, routes, shutdown.clone()),
+        sockets.drain_on(shutdown)
+    )?;
+    Ok(())
 }
 
 fn warn_if_authentication_disabled(bind: SocketAddr, secret: Option<&str>) {
@@ -217,7 +222,10 @@ async fn serve_routes(
 async fn control_plane_routes(
     config: ControlPlaneProcessConfig,
     stop: tokio_util::sync::CancellationToken,
-) -> Result<tonic::service::Routes> {
+) -> Result<(
+    tonic::service::Routes,
+    Arc<super::socket_gateway::SocketGateway>,
+)> {
     let issuer = super::ActorJwtIssuer::from_base64_pkcs8(
         &config.jwt_signing_key,
         config.jwt_key_id,
@@ -351,7 +359,8 @@ async fn control_plane_routes(
         socket_events,
     )?;
     let public_origin = config.sandbox_provider.public_origin.clone();
-    let gateway = super::gateway::Gateway::new(&issuer, public_origin.clone(), socket_gateway)?;
+    let gateway =
+        super::gateway::Gateway::new(&issuer, public_origin.clone(), socket_gateway.clone())?;
     let claims: Arc<dyn PlatformEvents<crate::platform_events::sandboxes::SandboxClaim>> =
         match &platform_events {
             Some(events) => events.clone(),
@@ -390,9 +399,9 @@ async fn control_plane_routes(
     .with_runtime_access(runtime_access)
     .with_log_manifests(manifests)
     .with_alarm_store(Arc::new(super::alarms::PostgresAlarmStore::new(database)));
-    if let Some(redis) = redis {
+    if let Some(redis) = &redis {
         service.routes = Arc::new(super::routes::RedisRoutes::new(
-            redis,
+            redis.clone(),
             "durable-actors:v1:routes",
         ));
     }
@@ -408,6 +417,14 @@ async fn control_plane_routes(
     }
     service.lifecycle.start_reconciliation(stop.clone());
     service.start_access_reconciliation(stop.clone());
+    if let Some(redis) = redis {
+        super::held_sockets::SocketReaper::start(
+            redis,
+            SOCKET_BUS_NAMESPACE,
+            Arc::new(super::socket_gateway::ServiceDisconnects(service.clone())),
+            stop.child_token(),
+        );
+    }
     service.start_alarm_scheduler(config.alarm_poll_interval, stop);
     let inventory = Arc::new(super::socket_inventory::ConnectionInventoryReader::new(
         Arc::new(service.lifecycle.clone()),
@@ -435,7 +452,10 @@ async fn control_plane_routes(
             .merge(super::mcp::router(public_api, admin, feedback)),
     );
     let internal_api = service.into_internal_service();
-    Ok(tonic::service::Routes::from(public_api).add_service(internal_api))
+    Ok((
+        tonic::service::Routes::from(public_api).add_service(internal_api),
+        socket_gateway,
+    ))
 }
 
 async fn snapshot_store(

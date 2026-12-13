@@ -3,6 +3,7 @@ use std::{env, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use axum::{Router, extract::State, http::StatusCode, routing::get};
+use futures_util::FutureExt;
 use tokio::time::Instant;
 use tracing::info;
 
@@ -19,7 +20,9 @@ use super::{
     socket_gateway::{EdgeSocketEvent, SocketEventReply, SocketGateway},
 };
 use crate::{
-    actor::{ActorInvocation, ActorKey, ActorSocketEffect, ActorSocketInvocation},
+    actor::{
+        ActorInvocation, ActorKey, ActorSocketConnection, ActorSocketEffect, ActorSocketInvocation,
+    },
     platform_events::{NoPlatformEvents, PlatformEvents, sockets::SocketEvent},
     redis_client::{Redis, RedisConfig},
     sockets::{
@@ -42,16 +45,17 @@ pub async fn serve_socket_edge(
     let gateway = Gateway::new(&config.issuer()?, String::new(), sockets.clone())?;
     let routes = Router::new()
         .route("/healthz", get(health))
-        .with_state(sockets)
+        .with_state(sockets.clone())
         .merge(gateway.router(backend));
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .context("bind durable-actors socket edge")?;
     info!(bind = %config.bind, "durable-actors socket edge is ready");
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .context("serve durable-actors socket edge")
+    let shutdown = shutdown.shared();
+    let served = axum::serve(listener, routes).with_graceful_shutdown(shutdown.clone());
+    let served = async { served.await.context("serve durable-actors socket edge") };
+    tokio::try_join!(served, sockets.drain_on(shutdown))?;
+    Ok(())
 }
 
 fn start_sockets(
@@ -231,6 +235,14 @@ impl SocketDispatcher for EdgeSocketDispatcher {
     ) -> Result<()> {
         self.sockets.publish(actor, effects);
         Ok(())
+    }
+
+    async fn hold(&self, admission: &SocketAdmission, connection: &ActorSocketConnection) {
+        self.sockets.bus.hold(&admission.actor, connection).await;
+    }
+
+    async fn release(&self, _: &SocketAdmission, connection_id: &str) {
+        self.sockets.bus.release(connection_id).await;
     }
 }
 
