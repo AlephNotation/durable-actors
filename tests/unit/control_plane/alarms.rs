@@ -63,6 +63,38 @@ async fn queued_alarms_are_reclaimed_after_their_window_expires() -> Result<()> 
 }
 
 #[tokio::test]
+async fn refreshed_claims_expire_only_after_refreshes_stop() -> Result<()> {
+    with_each_store(async |store| {
+        store.update(&actor(), Some(100)).await?;
+        let alarm = store.claim_due(100, 0, 100).await?.remove(0);
+
+        assert!(store.refresh(&alarm, 100, 200).await?);
+
+        assert!(store.claim_due(300, 199, 100).await?.is_empty());
+        assert_eq!(store.claim_due(300, 200, 100).await?, vec![alarm]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stale_refreshes_leave_reclaimed_and_replaced_alarms_alone() -> Result<()> {
+    with_each_store(async |store| {
+        store.update(&actor(), Some(100)).await?;
+        let stale = store.claim_due(100, 0, 100).await?.remove(0);
+        let reclaimed = store.claim_due(400, 100, 100).await?.remove(0);
+
+        assert!(!store.refresh(&stale, 100, 450).await?);
+        assert_eq!(store.claim_due(500, 400, 100).await?, vec![reclaimed]);
+
+        store.update(&actor(), Some(600)).await?;
+        assert!(!store.refresh(&stale, 500, 650).await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn latest_update_replaces_or_deletes_an_alarm() -> Result<()> {
     with_each_store(async |store| {
         store.update(&actor(), Some(200)).await?;
@@ -253,6 +285,26 @@ async fn suspended_deliveries_preserve_the_alarm_without_retries() -> Result<()>
     assert_eq!(delivery.0.load(Ordering::SeqCst), 1);
     assert_eq!(store.get(&actor()).await?, Some(100));
     assert_eq!(store.claim_due(400, 100, 1).await?, vec![alarm]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_delivery_keeps_its_claim_fresh() -> Result<()> {
+    struct ProbingDelivery(Arc<MemoryAlarmStore>);
+    #[async_trait]
+    impl AlarmDelivery for ProbingDelivery {
+        async fn attempt(&self, _: &ClaimedAlarm) -> Result<()> {
+            tokio::time::sleep(CLAIM_REFRESH_INTERVAL + Duration::from_secs(1)).await;
+            anyhow::ensure!(self.0.claim_due(now_ms()?, 100, 1).await?.is_empty());
+            Ok(())
+        }
+    }
+    let store = Arc::new(MemoryAlarmStore::default());
+    let alarm = due_alarm(&store).await?;
+
+    deliver_claimed(&*store, &ProbingDelivery(store.clone()), &alarm, 100).await;
+
+    assert_eq!(store.get(&actor()).await?, None);
     Ok(())
 }
 

@@ -20,8 +20,8 @@ pub(super) const MAX_IN_FLIGHT: usize = 100;
 pub(super) const MAX_RETRIES: u32 = 6;
 pub(super) const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
 pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-// A live delivery must finish before its claim expires, or another poll delivers it concurrently.
-pub(super) const QUEUED_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub(super) const CLAIM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const QUEUED_TIMEOUT: Duration = Duration::from_secs(90);
 pub(super) const ALARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +42,8 @@ pub(super) trait AlarmStore: Send + Sync {
         expired_before_ms: i64,
         limit: usize,
     ) -> Result<Vec<ClaimedAlarm>>;
+    /// Moves the claim from `queued_at_ms` to `now_ms`; false once another claim replaced it.
+    async fn refresh(&self, alarm: &ClaimedAlarm, queued_at_ms: i64, now_ms: i64) -> Result<bool>;
     async fn finish(&self, alarm: &ClaimedAlarm) -> Result<()>;
     /// Releases the claim and makes the alarm due again at `at_ms`, unless the actor replaced it.
     async fn retry(&self, alarm: &ClaimedAlarm, at_ms: i64) -> Result<()>;
@@ -81,39 +83,53 @@ async fn run(
             _ = tokio::time::sleep(poll_interval) => {}
         }
         while tasks.try_join_next().is_some() {}
-        for alarm in claim(&*store, slots.available_permits()).await {
+        let (queued_at_ms, alarms) = claim(&*store, slots.available_permits()).await;
+        for alarm in alarms {
             let slot = slots
                 .clone()
                 .try_acquire_owned()
                 .expect("alarm claims stay within free slots");
             let (store, delivery) = (store.clone(), delivery.clone());
             tasks.spawn(async move {
-                deliver(&*store, &*delivery, &alarm).await;
+                deliver_claimed(&*store, &*delivery, &alarm, queued_at_ms).await;
                 drop(slot);
             });
         }
     }
 }
 
-async fn claim(store: &dyn AlarmStore, limit: usize) -> Vec<ClaimedAlarm> {
+async fn claim(store: &dyn AlarmStore, limit: usize) -> (i64, Vec<ClaimedAlarm>) {
     if limit == 0 {
-        return Vec::new();
+        return (0, Vec::new());
     }
     match claim_due(store, limit).await {
-        Ok(alarms) => alarms,
+        Ok(claimed) => claimed,
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "could not claim due alarms");
-            Vec::new()
+            (0, Vec::new())
         }
     }
 }
 
-async fn claim_due(store: &dyn AlarmStore, limit: usize) -> Result<Vec<ClaimedAlarm>> {
+async fn claim_due(store: &dyn AlarmStore, limit: usize) -> Result<(i64, Vec<ClaimedAlarm>)> {
     let now_ms = now_ms()?;
     let queued_timeout_ms = i64::try_from(QUEUED_TIMEOUT.as_millis())?;
-    store
+    let alarms = store
         .claim_due(now_ms, now_ms.saturating_sub(queued_timeout_ms), limit)
-        .await
+        .await?;
+    Ok((now_ms, alarms))
+}
+
+async fn deliver_claimed(
+    store: &dyn AlarmStore,
+    delivery: &dyn AlarmDelivery,
+    alarm: &ClaimedAlarm,
+    queued_at_ms: i64,
+) {
+    tokio::select! {
+        () = deliver(store, delivery, alarm) => {}
+        () = keep_claimed(store, alarm, queued_at_ms) => {}
+    }
 }
 
 async fn deliver(store: &dyn AlarmStore, delivery: &dyn AlarmDelivery, alarm: &ClaimedAlarm) {
@@ -145,6 +161,32 @@ async fn retry(store: &dyn AlarmStore, alarm: &ClaimedAlarm) -> Result<()> {
     let delay = FIRST_RETRY_DELAY * 2_u32.pow(alarm.retry_count);
     let delay_ms = i64::try_from(delay.as_millis())?;
     store.retry(alarm, now_ms()? + delay_ms).await
+}
+
+/// Never completes, so the delivery always decides when the claim ends.
+async fn keep_claimed(store: &dyn AlarmStore, alarm: &ClaimedAlarm, mut queued_at_ms: i64) {
+    loop {
+        tokio::time::sleep(CLAIM_REFRESH_INTERVAL).await;
+        match refresh(store, alarm, queued_at_ms).await {
+            Ok(Some(refreshed_ms)) => queued_at_ms = refreshed_ms,
+            Ok(None) => break,
+            Err(error) => {
+                let actor = alarm.actor.storage_key();
+                tracing::warn!(error = %format!("{error:#}"), %actor, "could not refresh alarm claim");
+            }
+        }
+    }
+    std::future::pending().await
+}
+
+async fn refresh(
+    store: &dyn AlarmStore,
+    alarm: &ClaimedAlarm,
+    queued_at_ms: i64,
+) -> Result<Option<i64>> {
+    let now_ms = now_ms()?;
+    let refreshed = store.refresh(alarm, queued_at_ms, now_ms).await?;
+    Ok(refreshed.then_some(now_ms))
 }
 
 fn now_ms() -> Result<i64> {
@@ -262,6 +304,27 @@ impl AlarmStore for PostgresAlarmStore {
                 })
             })
             .collect()
+    }
+
+    async fn refresh(&self, alarm: &ClaimedAlarm, queued_at_ms: i64, now_ms: i64) -> Result<bool> {
+        let revision = i64::try_from(alarm.revision).context("alarm revision overflow")?;
+        let updated = self
+            .database
+            .execute(
+                "UPDATE durable_actors_alarm SET queued_at_ms = $6
+                 WHERE project_id = $1 AND actor_name = $2 AND actor_id = $3
+                   AND revision = $4 AND queued_at_ms = $5",
+                &[
+                    &alarm.actor.project_id,
+                    &alarm.actor.actor_name,
+                    &alarm.actor.actor_id,
+                    &revision,
+                    &queued_at_ms,
+                    &now_ms,
+                ],
+            )
+            .await?;
+        Ok(updated == 1)
     }
 
     async fn finish(&self, alarm: &ClaimedAlarm) -> Result<()> {
@@ -436,6 +499,28 @@ impl AlarmStore for SqliteAlarmStore {
         .await
     }
 
+    async fn refresh(&self, alarm: &ClaimedAlarm, queued_at_ms: i64, now_ms: i64) -> Result<bool> {
+        let revision = i64::try_from(alarm.revision).context("alarm revision overflow")?;
+        let actor = alarm.actor.clone();
+        self.run(move |connection| {
+            let updated = connection.execute(
+                "UPDATE alarms SET queued_at_ms = ?6
+                 WHERE project_id = ?1 AND actor_name = ?2 AND actor_id = ?3
+                   AND revision = ?4 AND queued_at_ms = ?5",
+                params![
+                    actor.project_id,
+                    actor.actor_name,
+                    actor.actor_id,
+                    revision,
+                    queued_at_ms,
+                    now_ms
+                ],
+            )?;
+            Ok(updated == 1)
+        })
+        .await
+    }
+
     async fn finish(&self, alarm: &ClaimedAlarm) -> Result<()> {
         let revision = i64::try_from(alarm.revision).context("alarm revision overflow")?;
         let actor = alarm.actor.clone();
@@ -549,6 +634,17 @@ impl AlarmStore for MemoryAlarmStore {
                 }
             })
             .collect())
+    }
+
+    async fn refresh(&self, alarm: &ClaimedAlarm, queued_at_ms: i64, now_ms: i64) -> Result<bool> {
+        let mut alarms = self.alarms.lock().unwrap();
+        let Some(current) = alarms.get_mut(&alarm.actor).filter(|current| {
+            current.revision == alarm.revision && current.queued_at_ms == Some(queued_at_ms)
+        }) else {
+            return Ok(false);
+        };
+        current.queued_at_ms = Some(now_ms);
+        Ok(true)
     }
 
     async fn finish(&self, alarm: &ClaimedAlarm) -> Result<()> {
