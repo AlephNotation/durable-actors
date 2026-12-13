@@ -1,5 +1,4 @@
 use crate::actor::{DatabaseCall, DatabaseResult, RowSink, SqlCell, SqlValue};
-use crate::payload::JsonText;
 use anyhow::{Result, anyhow, bail, ensure};
 use rusqlite::{
     Connection, ToSql,
@@ -8,7 +7,7 @@ use rusqlite::{
 };
 use serde_json::value::RawValue;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     path::PathBuf,
     sync::{
@@ -19,6 +18,7 @@ use std::{
 
 mod requests;
 mod written;
+pub(crate) use requests::KeptResults;
 use requests::RecentRequests;
 use written::{Indexes, WriteTarget};
 
@@ -64,7 +64,7 @@ pub(crate) fn out_of_memory(error: &anyhow::Error) -> bool {
 
 pub(crate) struct SqliteDatabase {
     engine: Arc<Mutex<Engine>>,
-    recent: RecentRequests,
+    recent: Arc<Mutex<RecentRequests>>,
 }
 
 #[derive(Debug)]
@@ -82,24 +82,32 @@ impl SqliteDatabase {
     }
 
     async fn open_limited(path: PathBuf, max_bytes: i64) -> Result<Self> {
-        let (engine, recent) = tokio::task::spawn_blocking(move || {
-            let engine = Engine::open(path, max_bytes)?;
-            let recent = RecentRequests::load(&engine.connection)?;
-            anyhow::Ok((engine, recent))
-        })
-        .await??;
+        let engine = tokio::task::spawn_blocking(move || Engine::open(path, max_bytes)).await??;
         Ok(Self {
+            recent: engine.recent.clone(),
             engine: Arc::new(Mutex::new(engine)),
-            recent,
         })
     }
 
     pub(crate) async fn call(
         &self,
         call: DatabaseCall,
-        mut rows: Box<dyn RowSink>,
+        rows: Box<dyn RowSink>,
     ) -> Result<Executed> {
-        self.run(move |engine| engine.call(call, rows.as_mut()))
+        self.call_for(call, rows, None).await
+    }
+
+    /// Runs `call` for `request`, whose ID commits with its first write so a retry is recognised.
+    pub(crate) async fn call_for(
+        &self,
+        call: DatabaseCall,
+        mut rows: Box<dyn RowSink>,
+        request: Option<&str>,
+    ) -> Result<Executed> {
+        let request = request
+            .filter(|request| !self.completed(request))
+            .map(str::to_owned);
+        self.run(move |engine| engine.call(call, rows.as_mut(), request))
             .await
     }
 
@@ -110,39 +118,9 @@ impl SqliteDatabase {
 
     /// Whether `request_id` is among the actor's last requests that wrote.
     pub(crate) fn completed(&self, request_id: &str) -> bool {
-        self.recent.contains(request_id)
-    }
-
-    /// Commits `request_id` among the last requests, with its result when small enough to keep.
-    /// Returns whether it committed anything, which it cannot inside an actor transaction.
-    pub(crate) async fn record_request(
-        &mut self,
-        request_id: &str,
-        result: Option<&JsonText>,
-    ) -> Result<bool> {
-        if result.is_none() && self.completed(request_id) {
-            return Ok(false);
-        }
-        let kept = result
-            .filter(|result| result.get().len() <= requests::MAX_KEPT_RESULT)
-            .cloned();
-        let id = request_id.to_owned();
-        let recorded = self
-            .run(move |engine| engine.record_request(&id, kept.as_ref().map(JsonText::get)))
-            .await?;
-        if recorded {
-            self.recent.push(request_id);
-        }
-        Ok(recorded)
-    }
-
-    /// The kept result of a request among the last ones, or `None` when it was not kept.
-    pub(crate) async fn request_result(&self, request_id: &str) -> Result<Option<JsonText>> {
-        let id = request_id.to_owned();
-        self.run(move |engine| requests::result(&engine.connection, &id))
-            .await?
-            .map(|result| JsonText::from_vec(result.into_bytes()))
-            .transpose()
+        self.recent
+            .lock()
+            .is_ok_and(|recent| recent.contains(request_id))
     }
 
     async fn run<T: Send + 'static>(
@@ -167,6 +145,13 @@ struct Engine {
     indexes: Indexes,
     index_rows: Cell<u64>,
     wrote: Cell<bool>,
+    recent: Arc<Mutex<RecentRequests>>,
+    /// The request of the current call, until its ID is in the open transaction or committed.
+    request: RefCell<Option<String>>,
+    /// Requests whose IDs the open transaction holds.
+    pending: RefCell<Vec<String>>,
+    /// Rows the request records wrote, which the actor is not billed for.
+    record_rows: Cell<u64>,
 }
 
 impl Engine {
@@ -192,16 +177,28 @@ impl Engine {
         }))?;
         let rollback = committed.clone();
         connection.rollback_hook(Some(move || rollback.store(false, Ordering::Relaxed)))?;
+        let recent = RecentRequests::load(&connection)?;
         Ok(Self {
             connection,
             committed,
             indexes: Indexes::default(),
             index_rows: Cell::new(0),
             wrote: Cell::new(false),
+            recent: Arc::new(Mutex::new(recent)),
+            request: RefCell::new(None),
+            pending: RefCell::new(Vec::new()),
+            record_rows: Cell::new(0),
         })
     }
 
-    fn call(&mut self, call: DatabaseCall, rows: &mut dyn RowSink) -> Result<Executed> {
+    fn call(
+        &mut self,
+        call: DatabaseCall,
+        rows: &mut dyn RowSink,
+        request: Option<String>,
+    ) -> Result<Executed> {
+        *self.request.get_mut() =
+            request.filter(|request| !self.pending.get_mut().contains(request));
         let changes = self.connection.total_changes();
         let result = match call {
             DatabaseCall::Commit => self.finish("COMMIT"),
@@ -217,7 +214,9 @@ impl Engine {
         // A statement such as INSERT OR FAIL can commit rows even when it returns an error.
         let committed =
             self.committed.swap(false, Ordering::Relaxed) && self.connection.is_autocommit();
-        let rows_written = self.connection.total_changes() - changes + self.index_rows.take();
+        self.settle_pending(committed);
+        let rows_written = self.connection.total_changes() - changes + self.index_rows.take()
+            - self.record_rows.take();
         Ok(Executed {
             result,
             committed,
@@ -226,15 +225,63 @@ impl Engine {
         })
     }
 
-    fn record_request(&mut self, request_id: &str, result: Option<&str>) -> Result<bool> {
-        if !self.connection.is_autocommit() {
-            return Ok(false);
+    /// Moves the requests of a transaction that just ended into the recent ones if it committed.
+    fn settle_pending(&mut self, committed: bool) {
+        if !self.connection.is_autocommit() || self.pending.get_mut().is_empty() {
+            return;
         }
-        let recorded = requests::record(&mut self.connection, request_id, result);
-        // The commit is the runtime's own, so the actor's next call must not report it.
-        self.committed.store(false, Ordering::Relaxed);
-        recorded?;
-        Ok(true)
+        let pending = std::mem::take(self.pending.get_mut());
+        if committed && let Ok(mut recent) = self.recent.lock() {
+            pending.into_iter().for_each(|request| recent.push(request));
+        }
+    }
+
+    /// Runs a write so the current request's ID commits with it. Outside a transaction the write
+    /// runs in one with the ID, which commits even when the write fails having changed rows, as
+    /// SQLite's own statement would have.
+    fn recorded<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.request.borrow().is_none() {
+            return write();
+        }
+        let wrapped = self.connection.is_autocommit();
+        if wrapped {
+            self.connection.execute_batch("BEGIN")?;
+        }
+        let changes = self.connection.total_changes();
+        let result = write();
+        let changed = self.connection.total_changes() != changes;
+        if changed {
+            self.record();
+        }
+        if wrapped && !self.connection.is_autocommit() {
+            let end = if result.is_ok() || changed {
+                "COMMIT"
+            } else {
+                "ROLLBACK"
+            };
+            if let Err(error) = self.connection.execute_batch(end) {
+                let _ = self.connection.execute_batch("ROLLBACK");
+                return Err(error.into());
+            }
+        }
+        result
+    }
+
+    /// Only a write that changed rows records the request, so one that rewrote identical values
+    /// still publishes nothing, and a retry of a call that only ran DDL runs it again.
+    fn record(&self) {
+        let Some(request) = self.request.borrow_mut().take() else {
+            return;
+        };
+        let changes = self.connection.total_changes();
+        match requests::record(&self.connection, &request) {
+            Ok(()) => self.pending.borrow_mut().push(request),
+            Err(error) => {
+                tracing::warn!(%error, request_id = request, "actor request could not be recorded")
+            }
+        }
+        self.record_rows
+            .set(self.record_rows.get() + self.connection.total_changes() - changes);
     }
 
     fn size(&self) -> Result<Option<u64>> {
@@ -256,11 +303,11 @@ impl Engine {
             DatabaseCall::InitializeFields { fields } => self.initialize(&fields)?,
             DatabaseCall::PersistField { name, value, .. } => {
                 self.wrote.set(true);
-                self.persist(&name, &value)?
+                self.recorded(|| self.persist(&name, &value))?
             }
             DatabaseCall::DeleteField { name, .. } => {
                 self.wrote.set(true);
-                self.delete(&name)?
+                self.recorded(|| self.delete(&name))?
             }
             DatabaseCall::Fields { .. }
             | DatabaseCall::Alarm
@@ -283,11 +330,17 @@ impl Engine {
         let (statement, target) = self.prepare_actor_statement(sql)?;
         // The commit hook misses some writes, such as VACUUM, so a statement that can write counts
         // as a commit outside a transaction. The rollback hook clears it if the statement fails.
-        if !statement.readonly() {
+        let readonly = statement.readonly();
+        if !readonly {
             self.committed.store(true, Ordering::Relaxed);
             self.wrote.set(true);
         }
-        let result = send_rows(statement, rusqlite::params_from_iter(bindings), rows);
+        let run = || send_rows(statement, rusqlite::params_from_iter(bindings), rows);
+        let result = if readonly || vacuum(sql) {
+            run()
+        } else {
+            self.recorded(run)
+        };
         // Usage reporting never fails the actor's statement.
         let index_rows = self.indexes.written(&self.connection, &target).unwrap_or(0);
         self.index_rows.set(self.index_rows.get() + index_rows);
@@ -383,6 +436,13 @@ impl Engine {
         }
         Ok(DatabaseResult::Done)
     }
+}
+
+/// VACUUM cannot run inside a transaction. It changes no data, so running it again is harmless.
+fn vacuum(sql: &str) -> bool {
+    sql.trim_start()
+        .get(..6)
+        .is_some_and(|word| word.eq_ignore_ascii_case("vacuum"))
 }
 
 fn storable(value: &RawValue) -> Result<()> {

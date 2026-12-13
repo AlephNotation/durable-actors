@@ -2285,7 +2285,7 @@ async fn retries_of_recent_requests_never_run_again_here_or_after_a_restore() ->
     assert_eq!(invoke(&host, "b").await?, completed(4));
     assert_eq!(invoke(&host, "a").await?, completed(1));
     assert_eq!(invoke(&host, "big").await?, already_completed());
-    assert_eq!(invoke(&host, "immediate").await?, already_completed());
+    assert_eq!(invoke(&host, "immediate").await?, completed(3));
     assert_eq!(executor.0.load(Ordering::Relaxed), 4);
     host.drain(Duration::from_secs(1)).await?;
 
@@ -2319,7 +2319,7 @@ async fn retries_of_recent_requests_never_run_again_here_or_after_a_restore() ->
         replication().await,
     );
     assert_eq!(invoke(&restored, "b").await?, completed(4));
-    assert_eq!(invoke(&restored, "a").await?, completed(1));
+    assert_eq!(invoke(&restored, "a").await?, already_completed());
     assert_eq!(invoke(&restored, "big").await?, already_completed());
     assert_eq!(invoke(&restored, "immediate").await?, already_completed());
     assert_eq!(executor.0.load(Ordering::Relaxed), 4);

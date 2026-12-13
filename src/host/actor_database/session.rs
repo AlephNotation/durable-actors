@@ -1,6 +1,7 @@
 use super::{
     ActorActivation, ActorStorage, CommitOrigin, DatabaseReply, DatabaseTimings,
-    PreparedActivation, PreparedInvocation, sqlite::SqliteDatabase,
+    PreparedActivation, PreparedInvocation,
+    sqlite::{KeptResults, SqliteDatabase},
 };
 use crate::host::HostEndpoint;
 use crate::node_cache::{NodeCacheClient, SlotFile};
@@ -190,7 +191,8 @@ impl DatabaseSession {
         }
         let immediate = call.immediate();
         let commit = matches!(call, DatabaseCall::Commit);
-        let executed = match cached.database.call(call, rows).await {
+        let request = origin.replayable.then_some(invocation.request_id.as_str());
+        let executed = match cached.database.call_for(call, rows, request).await {
             Ok(executed) => executed,
             Err(error) => {
                 return Ok(DatabaseReply::Rejected {
@@ -234,10 +236,6 @@ impl DatabaseSession {
         origin: CommitOrigin,
     ) -> Result<()> {
         self.storage.ensure_authority()?;
-        if origin.replayable {
-            self.record_request(cached, &invocation.request_id, None)
-                .await?;
-        }
         let txid = cached.synced;
         ensure!(
             cached.published.is_none_or(|published| published < txid),
@@ -323,6 +321,7 @@ impl DatabaseSession {
             result,
         ) {
             (Some(txid), Some(result)) => {
+                cached.keep(&invocation.request_id, &result);
                 self.publish_result(invocation, owner_epoch, &mut cached, result, txid, origin)
                     .await
             }
@@ -330,7 +329,7 @@ impl DatabaseSession {
                 "a result passed on as it arrived cannot be kept with its state"
             )),
             (None, Some(result)) => {
-                cached.remember(&invocation.request_id, result);
+                cached.keep(&invocation.request_id, &result);
                 Ok(())
             }
             (None, None) => Ok(()),
@@ -636,9 +635,7 @@ impl DatabaseSession {
     ) -> Result<Option<ActorExecutionResult>> {
         let result = match self.replay_last(cached, request_id, owner_epoch).await? {
             Some(result) => Some(result),
-            None if cached.database.completed(request_id) => {
-                cached.database.request_result(request_id).await?
-            }
+            None if cached.database.completed(request_id) => cached.kept.get(request_id).cloned(),
             None => return Ok(None),
         };
         Ok(Some(match result {
@@ -714,14 +711,6 @@ impl DatabaseSession {
         txid: u64,
         origin: CommitOrigin,
     ) -> Result<()> {
-        // The record commits after `txid`, so it would publish another call's later commits early.
-        let txid = if origin.replayable && txid == cached.synced {
-            self.record_request(cached, &invocation.request_id, Some(&result))
-                .await?;
-            cached.synced
-        } else {
-            txid
-        };
         self.publish_state(
             invocation,
             owner_epoch,
@@ -731,24 +720,6 @@ impl DatabaseSession {
             origin,
         )
         .await?;
-        Ok(())
-    }
-
-    /// Commits the request among the actor's last ones, so the publication about to follow
-    /// carries it with the request's writes. A request that fails to record is left out of them.
-    async fn record_request(
-        &self,
-        cached: &mut ResidentDatabase,
-        request_id: &str,
-        result: Option<&JsonText>,
-    ) -> Result<()> {
-        match cached.database.record_request(request_id, result).await {
-            Ok(true) => cached.synced = self.replication.sync(&cached.sqlite.path()).await?,
-            Ok(false) => {}
-            Err(error) => {
-                warn!(error = %format!("{error:#}"), request_id, "actor request could not be recorded")
-            }
-        }
         Ok(())
     }
 
@@ -974,6 +945,7 @@ struct ResidentDatabase {
     synced: u64,
     last_request_id: Option<String>,
     last_result: Option<JsonText>,
+    kept: KeptResults,
     next_write: Option<WritePlan>,
     pending: Option<PendingStateCommit>,
 }
@@ -1001,6 +973,7 @@ impl ResidentDatabase {
             written: false,
             last_request_id: None,
             last_result: None,
+            kept: KeptResults::default(),
             next_write: None,
             pending: None,
         })
@@ -1047,11 +1020,10 @@ impl ResidentDatabase {
         self.last_result = completion.map(|completion| completion.result);
     }
 
-    /// Keeps the result of a recorded request whose writes were all published as it ran.
-    fn remember(&mut self, request_id: &str, result: JsonText) {
+    /// Keeps the result of a request whose ID committed with its writes.
+    fn keep(&mut self, request_id: &str, result: &JsonText) {
         if self.database.completed(request_id) {
-            self.last_request_id = Some(request_id.to_owned());
-            self.last_result = Some(result);
+            self.kept.keep(request_id, result);
         }
     }
 

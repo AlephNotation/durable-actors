@@ -672,23 +672,41 @@ fn a_query_past_the_heap_limit_runs_out_of_memory_and_the_database_keeps_working
     })
 }
 
+async fn write_for(database: &SqliteDatabase, sql: &str, request: &str) -> Result<Executed> {
+    let call = DatabaseCall::Exec {
+        sql: sql.into(),
+        bindings: Vec::new(),
+        immediate: true,
+    };
+    database
+        .call_for(call, rows::ignored(), Some(request))
+        .await
+}
+
 #[tokio::test]
-async fn recent_requests_keep_the_last_256_and_survive_a_reopen() -> Result<()> {
-    let (directory, mut database) = database().await?;
+async fn request_ids_commit_with_their_writes_and_survive_a_reopen() -> Result<()> {
+    let (directory, database) = database().await?;
+    exec(&database, "CREATE TABLE t (x)", Vec::new(), true).await?;
     for index in 0..300 {
-        let result = JsonText::from(json!(index));
-        database
-            .record_request(&format!("request-{index}"), Some(&result))
-            .await?;
+        let executed = write_for(
+            &database,
+            "INSERT INTO t VALUES (1)",
+            &format!("request-{index}"),
+        )
+        .await?;
+        assert_eq!(executed.rows_written, 1);
     }
+    write_for(&database, "SELECT count(*) FROM t", "read").await?;
+    exec(&database, "BEGIN", Vec::new(), true).await?;
+    write_for(&database, "INSERT INTO t VALUES (2)", "rolled-back").await?;
+    exec(&database, "ROLLBACK", Vec::new(), true).await?;
+    assert!(!database.completed("read"));
+    assert!(!database.completed("rolled-back"));
     drop(database);
     let reopened = SqliteDatabase::open(directory.path().join("actor.sqlite")).await?;
     assert!(!reopened.completed("request-43"));
     assert!(reopened.completed("request-44"));
-    assert_eq!(
-        reopened.request_result("request-299").await?,
-        Some(JsonText::from(json!(299)))
-    );
+    assert!(reopened.completed("request-299"));
     let Err(error) = select(&reopened, "SELECT count(*) FROM __terse_requests").await else {
         anyhow::bail!("actors read the runtime's request table");
     };
