@@ -141,6 +141,13 @@ impl ActorInvocationFailure {
             message: "actor execution completed, but its durable publication outcome could not be confirmed".into(),
         }
     }
+
+    pub(crate) fn already_completed() -> Self {
+        Self {
+            code: "already_completed".into(),
+            message: "this request already ran once; its result was not kept".into(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]

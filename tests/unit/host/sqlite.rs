@@ -671,3 +671,27 @@ fn a_query_past_the_heap_limit_runs_out_of_memory_and_the_database_keeps_working
         Ok(())
     })
 }
+
+#[tokio::test]
+async fn recent_requests_keep_the_last_256_and_survive_a_reopen() -> Result<()> {
+    let (directory, mut database) = database().await?;
+    for index in 0..300 {
+        let result = JsonText::from(json!(index));
+        database
+            .record_request(&format!("request-{index}"), Some(&result))
+            .await?;
+    }
+    drop(database);
+    let reopened = SqliteDatabase::open(directory.path().join("actor.sqlite")).await?;
+    assert!(!reopened.completed("request-43"));
+    assert!(reopened.completed("request-44"));
+    assert_eq!(
+        reopened.request_result("request-299").await?,
+        Some(JsonText::from(json!(299)))
+    );
+    let Err(error) = select(&reopened, "SELECT count(*) FROM __terse_requests").await else {
+        anyhow::bail!("actors read the runtime's request table");
+    };
+    assert!(format!("{error:#}").contains(RESERVED));
+    Ok(())
+}

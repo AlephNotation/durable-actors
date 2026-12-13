@@ -1003,7 +1003,8 @@ impl ActorOperation {
     fn commit_origin(&self) -> CommitOrigin {
         match self {
             Self::Socket(invocation) => CommitOrigin::socket(&invocation.event),
-            _ => CommitOrigin::default(),
+            Self::Method(..) => CommitOrigin::request(),
+            Self::Activate { .. } => CommitOrigin::default(),
         }
     }
 

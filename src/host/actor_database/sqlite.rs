@@ -1,4 +1,5 @@
 use crate::actor::{DatabaseCall, DatabaseResult, RowSink, SqlCell, SqlValue};
+use crate::payload::JsonText;
 use anyhow::{Result, anyhow, bail, ensure};
 use rusqlite::{
     Connection, ToSql,
@@ -16,7 +17,9 @@ use std::{
     },
 };
 
+mod requests;
 mod written;
+use requests::RecentRequests;
 use written::{Indexes, WriteTarget};
 
 const FILES: &str = "actor invocations own SQLite database files";
@@ -61,6 +64,7 @@ pub(crate) fn out_of_memory(error: &anyhow::Error) -> bool {
 
 pub(crate) struct SqliteDatabase {
     engine: Arc<Mutex<Engine>>,
+    recent: RecentRequests,
 }
 
 #[derive(Debug)]
@@ -78,9 +82,15 @@ impl SqliteDatabase {
     }
 
     async fn open_limited(path: PathBuf, max_bytes: i64) -> Result<Self> {
-        let engine = tokio::task::spawn_blocking(move || Engine::open(path, max_bytes)).await??;
+        let (engine, recent) = tokio::task::spawn_blocking(move || {
+            let engine = Engine::open(path, max_bytes)?;
+            let recent = RecentRequests::load(&engine.connection)?;
+            anyhow::Ok((engine, recent))
+        })
+        .await??;
         Ok(Self {
             engine: Arc::new(Mutex::new(engine)),
+            recent,
         })
     }
 
@@ -89,24 +99,63 @@ impl SqliteDatabase {
         call: DatabaseCall,
         mut rows: Box<dyn RowSink>,
     ) -> Result<Executed> {
-        let engine = self.engine.clone();
-        tokio::task::spawn_blocking(move || {
-            engine
-                .lock()
-                .map_err(|_| anyhow!("actor database is poisoned"))?
-                .call(call, rows.as_mut())
-        })
-        .await?
+        self.run(move |engine| engine.call(call, rows.as_mut()))
+            .await
     }
 
     /// The committed database's size, or `None` while an actor transaction is open.
     pub(crate) async fn size(&self) -> Result<Option<u64>> {
+        self.run(|engine| engine.size()).await
+    }
+
+    /// Whether `request_id` is among the actor's last requests that wrote.
+    pub(crate) fn completed(&self, request_id: &str) -> bool {
+        self.recent.contains(request_id)
+    }
+
+    /// Commits `request_id` among the last requests, with its result when small enough to keep.
+    /// Returns whether it committed anything, which it cannot inside an actor transaction.
+    pub(crate) async fn record_request(
+        &mut self,
+        request_id: &str,
+        result: Option<&JsonText>,
+    ) -> Result<bool> {
+        if result.is_none() && self.completed(request_id) {
+            return Ok(false);
+        }
+        let kept = result
+            .filter(|result| result.get().len() <= requests::MAX_KEPT_RESULT)
+            .cloned();
+        let id = request_id.to_owned();
+        let recorded = self
+            .run(move |engine| engine.record_request(&id, kept.as_ref().map(JsonText::get)))
+            .await?;
+        if recorded {
+            self.recent.push(request_id);
+        }
+        Ok(recorded)
+    }
+
+    /// The kept result of a request among the last ones, or `None` when it was not kept.
+    pub(crate) async fn request_result(&self, request_id: &str) -> Result<Option<JsonText>> {
+        let id = request_id.to_owned();
+        self.run(move |engine| requests::result(&engine.connection, &id))
+            .await?
+            .map(|result| JsonText::from_vec(result.into_bytes()))
+            .transpose()
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
-            engine
-                .lock()
-                .map_err(|_| anyhow!("actor database is poisoned"))?
-                .size()
+            work(
+                &mut *engine
+                    .lock()
+                    .map_err(|_| anyhow!("actor database is poisoned"))?,
+            )
         })
         .await?
     }
@@ -175,6 +224,17 @@ impl Engine {
             rows_written,
             wrote: self.wrote.take(),
         })
+    }
+
+    fn record_request(&mut self, request_id: &str, result: Option<&str>) -> Result<bool> {
+        if !self.connection.is_autocommit() {
+            return Ok(false);
+        }
+        let recorded = requests::record(&mut self.connection, request_id, result);
+        // The commit is the runtime's own, so the actor's next call must not report it.
+        self.committed.store(false, Ordering::Relaxed);
+        recorded?;
+        Ok(true)
     }
 
     fn size(&self) -> Result<Option<u64>> {

@@ -2226,6 +2226,108 @@ async fn retries_an_ambiguous_commit_without_executing_the_request_twice() -> Re
     Ok(())
 }
 
+/// Counts each run in `count`. `immediate-*` requests publish their write as it happens, as the
+/// TypeScript SDK does, and `big-*` requests return more than a kept result holds.
+struct RecordedExecutor(AtomicU64);
+
+#[async_trait]
+impl ActorExecutor for RecordedExecutor {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn invoke(
+        &self,
+        invocation: ActorMethodInvocation,
+        database: Arc<dyn ActorDatabase>,
+    ) -> Result<ActorMethodOutcome> {
+        let count = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        let immediate = invocation.request_id.starts_with("immediate");
+        persist_fields(&*database, json!({ "count": count }), immediate).await?;
+        database.call(DatabaseCall::Commit, rows::ignored()).await?;
+        let result = if invocation.request_id.starts_with("big") {
+            json!("x".repeat(70 << 10))
+        } else {
+            json!(count)
+        };
+        Ok(ActorMethodOutcome::Completed {
+            result: result.into(),
+            effects: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn retries_of_recent_requests_never_run_again_here_or_after_a_restore() -> Result<()> {
+    let already_completed = || ActorExecutionResult::Failed {
+        failure: ActorInvocationFailure::already_completed(),
+    };
+    let executor = Arc::new(RecordedExecutor(AtomicU64::new(0)));
+    let writes = Arc::new(FakeStateTransport::default());
+    let endpoint = HostEndpoint {
+        id: super::super::HostId::new("host-1"),
+        route: "http://host.invalid/".into(),
+    };
+    let host = create_host(
+        endpoint.clone(),
+        executor.clone(),
+        Arc::new(FakeAuthority::default()),
+        writes.clone(),
+        Arc::new(EmptySocketPublisher),
+        replication().await,
+    );
+    assert_eq!(invoke(&host, "a").await?, completed(1));
+    assert!(matches!(
+        invoke(&host, "big").await?,
+        ActorExecutionResult::Completed { .. }
+    ));
+    assert_eq!(invoke(&host, "immediate").await?, completed(3));
+    assert_eq!(invoke(&host, "immediate").await?, completed(3));
+    assert_eq!(invoke(&host, "b").await?, completed(4));
+    assert_eq!(invoke(&host, "a").await?, completed(1));
+    assert_eq!(invoke(&host, "big").await?, already_completed());
+    assert_eq!(invoke(&host, "immediate").await?, already_completed());
+    assert_eq!(executor.0.load(Ordering::Relaxed), 4);
+    host.drain(Duration::from_secs(1)).await?;
+
+    let snapshots = writes.writes.lock().unwrap().clone();
+    let decoded = snapshots
+        .iter()
+        .map(StateSnapshot::decode)
+        .collect::<Result<Vec<_>>>()?;
+    let history = decoded
+        .iter()
+        .skip(1)
+        .zip(snapshots.iter())
+        .map(|(next, bytes)| {
+            (
+                next.sqlite.parent.as_ref().unwrap().object.clone(),
+                bytes.clone(),
+            )
+        })
+        .collect();
+    let head = decoded.last().unwrap().state_version;
+    let restored = create_host(
+        endpoint,
+        executor.clone(),
+        Arc::new(FakeAuthority {
+            initial_state: Some((head, snapshots.last().unwrap().clone())),
+            history,
+            ..Default::default()
+        }),
+        writes.clone(),
+        Arc::new(EmptySocketPublisher),
+        replication().await,
+    );
+    assert_eq!(invoke(&restored, "b").await?, completed(4));
+    assert_eq!(invoke(&restored, "a").await?, completed(1));
+    assert_eq!(invoke(&restored, "big").await?, already_completed());
+    assert_eq!(invoke(&restored, "immediate").await?, already_completed());
+    assert_eq!(executor.0.load(Ordering::Relaxed), 4);
+    assert_eq!(invoke(&restored, "c").await?, completed(5));
+    restored.drain(Duration::from_secs(1)).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn preserves_executor_resource_failures() -> Result<()> {
     for code in ["resource_exhausted", "out_of_memory"] {

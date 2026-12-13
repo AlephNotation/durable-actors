@@ -317,7 +317,7 @@ paths:
                 When the gateway cannot connect to a cached host, it returns not_executed with reason upstream_not_reached; the SDK clears the target and retries once through control-plane resolution with the same requestId.
                 A control-plane outcome of unauthenticated means the host rejected its ticket before execution; HTTP 401 means the caller credential was rejected.
                 Actor failures and ambiguous errors are never automatically replayed. An outcome_unknown error means execution may have occurred.
-                requestId identifies an attempt; it does not deduplicate execution.
+                A retry with the requestId of one of the actor's last 256 calls that wrote state never runs again: it returns the call's result, or fails with already_completed when the result was not kept.
             requestBody:
                 required: true
                 content:
@@ -1534,7 +1534,7 @@ components:
                   properties:
                       metadata: { $ref: "#/components/schemas/ActorInvocationMetadata" }
                       type: { const: failed }
-                      code: { type: string, minLength: 1, description: "Includes actor_error, out_of_memory, timed_out, unavailable and outcome_unknown." }
+                      code: { type: string, minLength: 1, description: "Includes actor_error, out_of_memory, timed_out, unavailable, outcome_unknown and already_completed." }
                       message: { type: string }
                       details: { $ref: "#/components/schemas/ActorStartFailure" }
                 - type: object

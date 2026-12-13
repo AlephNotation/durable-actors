@@ -121,10 +121,7 @@ impl DatabaseSession {
             ));
         }
         Ok(match result {
-            Some(result) => PreparedInvocation::Completed(ActorExecutionResult::Completed {
-                result: result.into(),
-                effects: vec![],
-            }),
+            Some(result) => PreparedInvocation::Completed(result),
             None => PreparedInvocation::Execute,
         })
     }
@@ -237,6 +234,10 @@ impl DatabaseSession {
         origin: CommitOrigin,
     ) -> Result<()> {
         self.storage.ensure_authority()?;
+        if origin.replayable {
+            self.record_request(cached, &invocation.request_id, None)
+                .await?;
+        }
         let txid = cached.synced;
         ensure!(
             cached.published.is_none_or(|published| published < txid),
@@ -328,7 +329,11 @@ impl DatabaseSession {
             (Some(_), None) => Err(anyhow::anyhow!(
                 "a result passed on as it arrived cannot be kept with its state"
             )),
-            (None, _) => Ok(()),
+            (None, Some(result)) => {
+                cached.remember(&invocation.request_id, result);
+                Ok(())
+            }
+            (None, None) => Ok(()),
         };
         let version = cached.state_version;
         if publication.is_err() {
@@ -621,9 +626,35 @@ impl DatabaseSession {
         }
     }
 
+    /// Answers a retry of one of the actor's last requests that wrote without running it again:
+    /// with its result when kept, and otherwise with a failure saying it already ran.
+    async fn replay(
+        &self,
+        cached: &mut ResidentDatabase,
+        request_id: &str,
+        owner_epoch: u64,
+    ) -> Result<Option<ActorExecutionResult>> {
+        let result = match self.replay_last(cached, request_id, owner_epoch).await? {
+            Some(result) => Some(result),
+            None if cached.database.completed(request_id) => {
+                cached.database.request_result(request_id).await?
+            }
+            None => return Ok(None),
+        };
+        Ok(Some(match result {
+            Some(result) => ActorExecutionResult::Completed {
+                result: result.into(),
+                effects: vec![],
+            },
+            None => ActorExecutionResult::Failed {
+                failure: ActorInvocationFailure::already_completed(),
+            },
+        }))
+    }
+
     /// A reopened database skipped its head's snapshot, so the head's stored result is read only
     /// when the head's own request is retried.
-    async fn replay(
+    async fn replay_last(
         &self,
         cached: &mut ResidentDatabase,
         request_id: &str,
@@ -683,6 +714,14 @@ impl DatabaseSession {
         txid: u64,
         origin: CommitOrigin,
     ) -> Result<()> {
+        // The record commits after `txid`, so it would publish another call's later commits early.
+        let txid = if origin.replayable && txid == cached.synced {
+            self.record_request(cached, &invocation.request_id, Some(&result))
+                .await?;
+            cached.synced
+        } else {
+            txid
+        };
         self.publish_state(
             invocation,
             owner_epoch,
@@ -692,6 +731,24 @@ impl DatabaseSession {
             origin,
         )
         .await?;
+        Ok(())
+    }
+
+    /// Commits the request among the actor's last ones, so the publication about to follow
+    /// carries it with the request's writes. A request that fails to record is left out of them.
+    async fn record_request(
+        &self,
+        cached: &mut ResidentDatabase,
+        request_id: &str,
+        result: Option<&JsonText>,
+    ) -> Result<()> {
+        match cached.database.record_request(request_id, result).await {
+            Ok(true) => cached.synced = self.replication.sync(&cached.sqlite.path()).await?,
+            Ok(false) => {}
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), request_id, "actor request could not be recorded")
+            }
+        }
         Ok(())
     }
 
@@ -988,6 +1045,14 @@ impl ResidentDatabase {
     ) {
         self.last_request_id = completion.as_ref().map(|_| request_id);
         self.last_result = completion.map(|completion| completion.result);
+    }
+
+    /// Keeps the result of a recorded request whose writes were all published as it ran.
+    fn remember(&mut self, request_id: &str, result: JsonText) {
+        if self.database.completed(request_id) {
+            self.last_request_id = Some(request_id.to_owned());
+            self.last_result = Some(result);
+        }
     }
 
     fn replay(&self, request_id: &str) -> Option<JsonText> {

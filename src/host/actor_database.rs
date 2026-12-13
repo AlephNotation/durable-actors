@@ -89,6 +89,8 @@ pub(crate) struct ActorActivation {
 pub(super) struct CommitOrigin {
     pub connection_id: Option<String>,
     pub interleaved: bool,
+    /// A retry of the request is answered from its first run rather than run again.
+    pub replayable: bool,
 }
 
 impl CommitOrigin {
@@ -101,7 +103,14 @@ impl CommitOrigin {
         };
         Self {
             connection_id: Some(connection.clone()),
-            interleaved: false,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn request() -> Self {
+        Self {
+            replayable: true,
+            ..Self::default()
         }
     }
 }
