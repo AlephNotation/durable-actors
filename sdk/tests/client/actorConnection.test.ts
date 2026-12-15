@@ -30,6 +30,22 @@ test("calls and messages share one socket opened with the session token", async 
     await assert.rejects(denied, invocationError("forbidden"))
 })
 
+test("calls that fail to serialize do not accumulate on a live socket", async () => {
+    const f = fixture()
+    const connection = f.connect()
+    const socket = await f.opened()
+    const pending = connection.invoke("Room", "one", "read", [])
+    const cyclic: unknown[] = []
+    cyclic.push(cyclic)
+
+    await assert.rejects(connection.invoke("Room", "one", "addStroke", [cyclic]), TypeError)
+
+    assert.equal(connection["calls"].size, 1)
+    assert.equal(socket.sent.length, 1)
+    socket.receive({ $call: 1, outcome: { type: "completed", result: 7 } })
+    assert.equal(await pending, 7)
+})
+
 test("the session is renewed on the open socket before it expires", async () => {
     const f = fixture()
     f.connect()
