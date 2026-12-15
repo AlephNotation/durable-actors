@@ -92,6 +92,27 @@ test("cold and warm HTTP invocations report their respective timings", async () 
     }
 })
 
+test("socket discovery distinguishes rejected credentials from service failures", async () => {
+    for (const [status, code] of [
+        [401, "unauthenticated"],
+        [403, "unauthenticated"],
+        [503, "unavailable"]
+    ] as const) {
+        const client = new RemoteActorClient(
+            { controlPlaneUrl: "http://localhost:7100", apiKey: "rejected" },
+            {
+                requestId: () => "grant-1",
+                telemetry: () => {},
+                fetch: async () => new Response(null, { status })
+            }
+        )
+        await assert.rejects(
+            client.connect("Room", "one", {}),
+            error => error instanceof ActorInvocationError && error.code === code && error.requestId === "grant-1"
+        )
+    }
+})
+
 test("resolves a fresh host socket grant before connecting", async () => {
     const requests: unknown[] = []
     const connection = fakeConnection()

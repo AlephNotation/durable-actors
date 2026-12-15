@@ -103,7 +103,11 @@ class RemoteActorClient extends HttpActorClient {
             }
         )
         if (!response.ok)
-            throw new ActorInvocationError("unavailable", requestId, `Socket setup returned HTTP ${response.status}`)
+            throw new ActorInvocationError(
+                response.status === 401 || response.status === 403 ? "unauthenticated" : "unavailable",
+                requestId,
+                `Socket setup returned HTTP ${response.status}`
+            )
         const grant = z
             .object({
                 websocketUrl: z.url().refine(url => ["ws:", "wss:"].includes(new URL(url).protocol))
