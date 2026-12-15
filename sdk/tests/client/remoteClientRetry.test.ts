@@ -6,6 +6,41 @@ import { test } from "node:test"
 import { RemoteActorClient } from "../../src/client/remoteClient.js"
 import { ActorInvocationError } from "../../src/errors.js"
 
+test("losing the response body after headers leaves the invocation outcome unknown", async () => {
+    let attempts = 0
+    const client = new RemoteActorClient(
+        { controlPlaneUrl: "http://localhost:7100" },
+        {
+            telemetry: () => {},
+            requestId: () => "call-1",
+            fetch: async () => {
+                attempts++
+                return new Response(
+                    new ReadableStream({
+                        start(controller) {
+                            controller.error(new TypeError("connection reset"))
+                        }
+                    })
+                )
+            }
+        }
+    )
+    await assert.rejects(
+        client.invoke("Counter", "one", "increment", []),
+        error =>
+            error instanceof ActorInvocationError && error.code === "outcome_unknown" && error.requestId === "call-1"
+    )
+    assert.equal(attempts, 1)
+})
+
+test("a complete response with malformed JSON remains a protocol error", async () => {
+    const client = new RemoteActorClient(
+        { controlPlaneUrl: "http://localhost:7100" },
+        { telemetry: () => {}, fetch: async () => new Response("invalid JSON") }
+    )
+    await assert.rejects(client.invoke("Counter", "one", "read", []), { name: "ActorProtocolError" })
+})
+
 for (const warm of [false, true])
     test(`${warm ? "warm" : "cold"} mutations with a lost HTTP response execute once and report outcome_unknown`, async t => {
         let executions = 0

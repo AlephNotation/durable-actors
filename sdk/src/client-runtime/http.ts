@@ -1,4 +1,4 @@
-import { ActorProtocolError } from "./errors.js"
+import { ActorInvocationError, ActorProtocolError } from "./errors.js"
 import type { JsonValue } from "./json.js"
 
 export function parseActorHostReply(reply: unknown): ActorHostReply {
@@ -63,11 +63,17 @@ export function connectionRefused(error: unknown, ancestors = new Set<unknown>()
     return connectionRefused(error.cause, visited)
 }
 
-export async function responseDocument(response: Response): Promise<unknown> {
+export async function responseDocument(response: Response, requestId: string): Promise<unknown> {
     try {
         return await response.json()
     } catch (error) {
-        throw new ActorProtocolError(`HTTP ${response.status} response was not valid JSON`, { cause: error })
+        if (error instanceof SyntaxError)
+            throw new ActorProtocolError(`HTTP ${response.status} response was not valid JSON`, { cause: error })
+        throw new ActorInvocationError(
+            "outcome_unknown",
+            requestId,
+            `HTTP ${response.status} response body could not be read`
+        )
     }
 }
 

@@ -109,7 +109,7 @@ export class HttpActorClient {
                 `control-plane invocation failed after it may have been dispatched: ${message}`
             )
         }
-        const document = await responseDocument(response)
+        const document = await responseDocument(response, invocation.requestId)
         if (!response.ok) this.throwResponseFailure(response, document, invocation.requestId)
         if (!isRecord(document))
             throw new ActorProtocolError("control-plane response did not contain an invocation outcome")
