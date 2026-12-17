@@ -37,7 +37,10 @@ function socketContract(
         version: 1,
         actorName: schema.actorName,
         schema: { $schema: "http://json-schema.org/draft-07/schema#", definitions },
-        emittable: schema.fields.filter(field => field.emittable).map(field => field.name)
+        emittable: schema.fields.filter(field => field.emittable).map(field => field.name),
+        handlesDisconnect:
+            instance.getProperty("onDisconnect")?.declarations?.some(declaration => declaration.parent === actor) ??
+            false
     }
 }
 

@@ -155,7 +155,8 @@ const documentSchema = z.strictObject({
                 version: z.literal(1),
                 actorName: component,
                 schema,
-                emittable: z.array(z.string())
+                emittable: z.array(z.string()),
+                handlesDisconnect: z.boolean().optional()
             }),
             rpc: z.strictObject({
                 schema,

@@ -575,3 +575,89 @@ impl SocketDispatcher for BusyBackend {
         Ok(vec![])
     }
 }
+
+#[tokio::test]
+async fn disconnects_skip_actors_without_a_disconnect_handler() -> Result<()> {
+    use super::super::{
+        ActorTokenPurpose,
+        admin::{AdminRegistry, HostLaunchSpec, LocalAdminRegistry},
+        contracts::PublicActorContract,
+    };
+    use crate::actor::{ActorKey, ActorSocketConnection, ActorSocketEvent, ActorSocketInvocation};
+    let issuer = super::super::service::tests::test_issuer()?;
+    let auth = ActorJwtVerifier::for_scope(
+        issuer.verifier_keys_json()?,
+        "issuer",
+        "invocation",
+        ActorTokenPurpose::Invocation,
+        std::time::Duration::from_secs(60),
+    )?;
+    let mut contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../sdk/tests/fixtures/public-contract.json"
+    ))?;
+    contract["actors"][0]["socket"]["handlesDisconnect"] = serde_json::json!(false);
+    let actor_name = contract["actors"][0]["actorName"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let registry = Arc::new(LocalAdminRegistry::default());
+    registry
+        .register_deployment(
+            &HostLaunchSpec {
+                image_policy: Default::default(),
+                organization_id: "org-test".into(),
+                sandboxes: Default::default(),
+                project_id: "default".into(),
+                source: None,
+                code_snapshot: None,
+                image_ref: "image".into(),
+                working_directory: "/app".into(),
+                actor_entrypoint: None,
+                secret_refs: vec![],
+            },
+            Some(&PublicActorContract::new(contract)?),
+        )
+        .await?;
+    let service = ControlPlaneService::new(
+        crate::ownership::testing::TestOwnership::default().ownerships,
+        auth,
+        registry,
+        issuer,
+        Arc::new(super::super::service::tests::UnavailableProvisioner),
+    );
+    let sockets = super::super::socket_gateway::SocketGateway::start(
+        super::super::socket_bus::MemorySocketHub::default().join(32768),
+        true,
+        tokio_util::sync::CancellationToken::new(),
+        crate::sandbox::connections::HostConnections::new()?.client,
+        Arc::new(crate::platform_events::NoPlatformEvents),
+    )?;
+
+    let effects = sockets
+        .dispatch(
+            &service,
+            None,
+            ActorSocketInvocation {
+                request_id: "closed".into(),
+                actor: ActorKey {
+                    project_id: "default".into(),
+                    actor_name,
+                    actor_id: "one".into(),
+                },
+                event: ActorSocketEvent::Disconnect {
+                    connection: ActorSocketConnection {
+                        id: "connection".into(),
+                        metadata: serde_json::Value::Null,
+                        tags: vec![],
+                    },
+                    code: 1000,
+                    reason: String::new(),
+                    was_clean: true,
+                },
+                connections: vec![],
+            },
+        )
+        .await?;
+    assert!(effects.is_empty());
+    Ok(())
+}

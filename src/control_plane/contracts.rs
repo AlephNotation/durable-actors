@@ -64,6 +64,30 @@ impl PublishedContract {
             .context("actor is not in the published contract")
     }
 
+    /// An actor whose contract predates `handlesDisconnect` counts as handling disconnects.
+    pub(crate) fn handles_disconnect(&self, actor_name: &str) -> bool {
+        self.contract["actors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|actor| actor["actorName"] == actor_name)
+            .is_none_or(|actor| actor["socket"]["handlesDisconnect"] != false)
+    }
+
+    /// Older CLIs reject contracts with fields they don't know, and only the gateway reads this one.
+    pub(crate) fn served(mut self) -> Self {
+        let actors = self
+            .contract
+            .get_mut("actors")
+            .and_then(Value::as_array_mut);
+        for actor in actors.into_iter().flatten() {
+            if let Some(socket) = actor.get_mut("socket").and_then(Value::as_object_mut) {
+                socket.remove("handlesDisconnect");
+            }
+        }
+        self
+    }
+
     pub(crate) fn new(contract: &PublicActorContract) -> Self {
         Self {
             contract_hash: contract.hash().into(),
@@ -328,6 +352,8 @@ struct SocketContract {
     actor_name: String,
     schema: Value,
     emittable: Vec<String>,
+    #[serde(rename = "handlesDisconnect", default)]
+    _handles_disconnect: Option<bool>,
 }
 
 #[derive(Deserialize)]
