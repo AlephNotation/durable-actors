@@ -517,7 +517,14 @@ async fn sandbox_regions_constrain_new_and_existing_actors() -> Result<()> {
         );
         service.region = Some("north-america-east".into());
         let result = service
-            .route_actor(&actor, "north-america-east", assigned, None, None)
+            .route_actor(
+                &actor,
+                "north-america-east",
+                assigned,
+                None,
+                None,
+                far_deadline(),
+            )
             .await;
         assert_eq!(
             result.is_ok(),
@@ -765,7 +772,14 @@ async fn an_actor_on_replaced_code_keeps_its_host_until_that_host_retires() -> R
     );
 
     let routed = service
-        .route_actor(&actor, "north-america-east", None, None, None)
+        .route_actor(
+            &actor,
+            "north-america-east",
+            None,
+            None,
+            None,
+            far_deadline(),
+        )
         .await?;
     assert_eq!(routed.placement.lease.route, "https://old.example.com");
     assert_eq!(routed.host_config_key, previous.host_config_key());
@@ -774,9 +788,173 @@ async fn an_actor_on_replaced_code_keeps_its_host_until_that_host_retires() -> R
         .0
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let waiting = service
-        .route_actor(&actor, "north-america-east", None, None, None)
+        .route_actor(
+            &actor,
+            "north-america-east",
+            None,
+            None,
+            None,
+            far_deadline(),
+        )
         .await;
     assert!(waiting.is_err_and(|error| error.is::<OwnershipHeld>()));
+    Ok(())
+}
+
+fn far_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + super::super::CONTROL_PLANE_REQUEST_TIMEOUT
+}
+
+#[derive(Default)]
+struct StalledProvisioner {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl HostProvisioner for StalledProvisioner {
+    async fn prepare_deployment(
+        &self,
+        source: &HostLaunchSpec,
+        _previous: Option<&HostLaunchSpec>,
+        _region: &str,
+    ) -> Result<(
+        HostLaunchSpec,
+        Option<crate::control_plane::contracts::PublicActorContract>,
+    )> {
+        Ok((source.clone(), None))
+    }
+
+    async fn wait_ready(&self, _host: &HostId) -> Result<()> {
+        std::future::pending().await
+    }
+
+    async fn ensure_actor_host(
+        &self,
+        _spec: &HostLaunchSpec,
+        _region: &str,
+        _actor: &ActorKey,
+        _claim: &crate::ownership::ActorClaim,
+        _node: Option<&str>,
+        _: Option<&crate::sandbox::assignment::InitialOperation>,
+    ) -> Result<(HostLease, u64, Option<crate::payload::JsonText>)> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err(anyhow::anyhow!("no spare sandbox").context(Unassigned))
+    }
+
+    async fn terminate_hosts(
+        &self,
+        _spec: &HostLaunchSpec,
+        _regions: &[String],
+    ) -> Result<HostTermination> {
+        unreachable!()
+    }
+}
+
+async fn stalled_service(
+    placements: &TestOwnership,
+) -> Result<(
+    ControlPlaneService,
+    Arc<StalledProvisioner>,
+    ActorKey,
+    HostLaunchSpec,
+)> {
+    let issuer = test_issuer()?;
+    let auth = ActorJwtVerifier::for_scope(
+        issuer.verifier_keys_json()?,
+        "issuer",
+        "invocation",
+        ActorTokenPurpose::Invocation,
+        Duration::from_secs(60),
+    )?;
+    let spec = HostLaunchSpec {
+        image_policy: Default::default(),
+        organization_id: "org-test".into(),
+        sandboxes: Default::default(),
+        project_id: "default".into(),
+        source: None,
+        code_snapshot: None,
+        image_ref: "image".into(),
+        working_directory: "/app".into(),
+        actor_entrypoint: None,
+        secret_refs: vec![],
+    };
+    let registry = Arc::new(LocalAdminRegistry::default());
+    registry.register_test_deployment(&spec).await?;
+    let provisioner = Arc::new(StalledProvisioner::default());
+    let service = ControlPlaneService::new(
+        placements.ownerships.clone(),
+        auth,
+        registry,
+        issuer,
+        provisioner.clone(),
+    );
+    let actor = ActorKey {
+        project_id: "default".into(),
+        actor_name: "Counter".into(),
+        actor_id: "one".into(),
+    };
+    Ok((service, provisioner, actor, spec))
+}
+
+#[tokio::test]
+async fn a_host_start_finishes_after_its_caller_stops_waiting() -> Result<()> {
+    let placements = TestOwnership::default();
+    let (service, provisioner, actor, spec) = stalled_service(&placements).await?;
+
+    tokio::select! {
+        _ = service.route_actor(&actor, "north-america-east", None, None, None, far_deadline()) => {
+            anyhow::bail!("the host start must stall")
+        }
+        _ = provisioner.entered.notified() => {}
+    }
+    provisioner.release.notify_one();
+
+    let next = HostId::new(format!("host.v3.{}.next", spec.host_config_key()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let claim = placements
+                .ownerships
+                .claim(&actor, &next, "next", "north-america-east", None)
+                .await?;
+            if matches!(claim, crate::ownership::Claim::Won(_)) {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the abandoned start must give its claim back")??;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_stops_waiting_for_a_starting_host_at_its_deadline() -> Result<()> {
+    let placements = TestOwnership::default();
+    let (service, _, actor, spec) = stalled_service(&placements).await?;
+    let starting = HostId::new(format!("host.v3.{}.starting", spec.host_config_key()));
+    let crate::ownership::Claim::Won(claim) = placements
+        .ownerships
+        .claim(&actor, &starting, "starting", "north-america-east", None)
+        .await?
+    else {
+        anyhow::bail!("the first claim must win");
+    };
+    placements
+        .adopt(&claim, "https://starting.example.com")
+        .await?;
+
+    let started = tokio::time::Instant::now();
+    let failed = service
+        .route_actor_when_ready(&actor, "north-america-east", None, None, None)
+        .await
+        .err()
+        .context("a host that never becomes ready must not hold the request")?;
+    assert!(failed.to_string().contains("still starting"));
+    assert!(
+        started.elapsed() < super::super::CONTROL_PLANE_REQUEST_TIMEOUT + Duration::from_secs(1)
+    );
     Ok(())
 }
 

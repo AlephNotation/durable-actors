@@ -786,6 +786,7 @@ impl ControlPlaneService {
                     home_region,
                     timings.as_deref_mut(),
                     operation,
+                    deadline,
                 )
                 .await
             {
@@ -827,6 +828,7 @@ impl ControlPlaneService {
         home_region: Option<&str>,
         mut timings: Option<&mut TargetResolutionTimings>,
         operation: Option<&InitialOperation>,
+        deadline: tokio::time::Instant,
     ) -> Result<RoutedActor> {
         self.validate_home_region(home_region)?;
         let generation = self.routes.generation(&actor.project_id).await;
@@ -858,7 +860,7 @@ impl ControlPlaneService {
         let lease_checked = current.as_ref().is_some_and(|placement| {
             host_matches_config(&placement.owner, &spec.host_config_key())
         });
-        let active = self.active_target(actor, &current, &spec).await?;
+        let active = self.active_target(actor, &current, &spec, deadline).await?;
         if lease_checked && let Some(timings) = timings.as_deref_mut() {
             timings.lease_checked_at_ms = Some(timings.elapsed_ms());
         }
@@ -876,6 +878,7 @@ impl ControlPlaneService {
                 owner_hint.as_ref(),
                 &regions,
                 operation,
+                deadline,
             )
             .await?;
         if let Some(timings) = timings.as_deref_mut() {
@@ -907,6 +910,7 @@ impl ControlPlaneService {
         Ok((placement, owner.map(|owner| owner.on_node(node))))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn provision_in_regions(
         &self,
         actor: &ActorKey,
@@ -915,6 +919,7 @@ impl ControlPlaneService {
         owner_hint: Option<&OwnershipHint>,
         regions: &[String],
         operation: Option<&InitialOperation>,
+        deadline: tokio::time::Instant,
     ) -> Result<RoutedActor> {
         let mut last_error = None;
         for region in regions {
@@ -944,7 +949,9 @@ impl ControlPlaneService {
                                 RegionConflict::new(&placement.home_region, &regions).into()
                             );
                         }
-                        if let Some(mut target) = self.active_target(actor, &current, spec).await? {
+                        if let Some(mut target) =
+                            self.active_target(actor, &current, spec, deadline).await?
+                        {
                             target.host_state = HostState::Cold;
                             return Ok(target);
                         }
@@ -968,87 +975,19 @@ impl ControlPlaneService {
         owner_hint: Option<&OwnershipHint>,
         operation: Option<&InitialOperation>,
     ) -> Result<RoutedActor> {
-        let region = current
-            .map(|p| p.home_region.clone())
-            .unwrap_or_else(|| requested_region.to_owned());
-        let host = new_host_id(&spec.host_config_key());
-        let session = uuid::Uuid::new_v4().to_string();
-        let claim = match self
-            .ownerships
-            .claim(actor, &host, &session, &region, owner_hint.cloned())
-            .await?
-        {
-            Claim::Won(claim) => claim,
-            Claim::Held => return Err(OwnershipHeld.into()),
+        let start = HostStart {
+            ownerships: self.ownerships.clone(),
+            provisioner: self.provisioner.clone(),
+            actor: actor.clone(),
+            spec: spec.clone(),
+            region: current
+                .map(|p| p.home_region.clone())
+                .unwrap_or_else(|| requested_region.to_owned()),
+            owner_hint: owner_hint.cloned(),
+            operation: operation.cloned(),
         };
-        let node = owner_hint.and_then(OwnershipHint::node);
-        let (lease, owner_epoch, initial_reply) = match self
-            .provisioner
-            .ensure_actor_host(spec, &region, actor, &claim, node, operation)
-            .await
-        {
-            Ok(ready) => ready,
-            Err(error) if error.is::<Unassigned>() => {
-                self.release_claim(&claim).await;
-                return Err(error);
-            }
-            Err(error) if error.is::<AssignmentOutcomeUnknown>() => return Err(error),
-            Err(error) if crate::sandbox::assignment::worth_another_sandbox(&error) => {
-                // The sandbox ran nothing and is retired, so the next host need not wait out its lease.
-                self.release_claim(&claim).await;
-                return Err(error.context(HostFailed));
-            }
-            Err(error) => return Err(error.context(HostFailed)),
-        };
-        ensure!(
-            owner_epoch == claim.record.epoch
-                && lease.id == claim.record.lease.id
-                && lease.session_id == claim.record.lease.session_id,
-            "host readiness does not match its ownership claim"
-        );
-        let ownerships = self.ownerships.clone();
-        let (routed, ready) = (actor.clone(), lease.clone());
-        tokio::spawn(async move {
-            if let Err(error) = ownerships.record_route(&routed, &ready).await {
-                warn!(error = %format!("{error:#}"), "claimed host route left to its first renewal");
-            }
-        });
-        Ok(RoutedActor {
-            initial_reply,
-            host_state: HostState::Cold,
-            placement: ObjectPlacement {
-                lease: lease.clone(),
-                object: actor.storage_key(),
-                owner: lease.id.clone(),
-                owner_epoch,
-                home_region: region,
-                state_version: 0,
-                state_object: None,
-                last_request_id: None,
-            },
-            host_config_key: spec.host_config_key(),
-        })
-    }
-
-    /// Gives back a claim no host received, leaving the record as its predecessor sealed it.
-    async fn release_claim(&self, claim: &ActorClaim) {
-        let unchanged = crate::ownership::SessionCheckpoint {
-            snapshot: claim.record.base.clone(),
-            progress: claim.progress,
-        };
-        let lease = &claim.record.lease;
-        if let Err(error) = self
-            .ownerships
-            .release(
-                &claim.record.actor,
-                &lease.id,
-                &lease.session_id,
-                Some(unchanged),
-            )
-            .await
-        {
-            warn!(error = %format!("{error:#}"), "unassigned ownership claim left to expire");
-        }
+        // Detached so a caller that stops waiting cannot strand the claim and its sandbox.
+        tokio::spawn(start.run()).await?
     }
 
     fn log_manifests(&self) -> Result<&Arc<dyn crate::bucket::ManifestStore>> {
@@ -1089,6 +1028,7 @@ impl ControlPlaneService {
         actor: &ActorKey,
         current: &Option<ObjectPlacement>,
         spec: &HostLaunchSpec,
+        deadline: tokio::time::Instant,
     ) -> Result<Option<RoutedActor>> {
         let Some(placement) = current else {
             return Ok(None);
@@ -1139,13 +1079,142 @@ impl ControlPlaneService {
         {
             return Ok(None);
         }
-        self.provisioner.wait_ready(&placement.owner).await?;
+        tokio::time::timeout_at(deadline, self.provisioner.wait_ready(&placement.owner))
+            .await
+            .map_err(|_| ClaimPending)??;
         Ok(Some(RoutedActor {
             initial_reply: None,
             host_state: HostState::Warm,
             placement: placement.clone(),
             host_config_key: config_key.into(),
         }))
+    }
+}
+
+struct HostStart {
+    ownerships: Arc<Ownerships>,
+    provisioner: Arc<dyn HostProvisioner>,
+    actor: ActorKey,
+    spec: HostLaunchSpec,
+    region: String,
+    owner_hint: Option<OwnershipHint>,
+    operation: Option<InitialOperation>,
+}
+
+impl HostStart {
+    async fn run(self) -> Result<RoutedActor> {
+        let claim = self.claim().await?;
+        let (lease, owner_epoch, initial_reply) = self.provision(&claim).await?;
+        ensure!(
+            owner_epoch == claim.record.epoch
+                && lease.id == claim.record.lease.id
+                && lease.session_id == claim.record.lease.session_id,
+            "host readiness does not match its ownership claim"
+        );
+        self.record_route(&lease);
+        Ok(self.routed(lease, owner_epoch, initial_reply))
+    }
+
+    async fn claim(&self) -> Result<ActorClaim> {
+        let host = new_host_id(&self.spec.host_config_key());
+        let session = uuid::Uuid::new_v4().to_string();
+        match self
+            .ownerships
+            .claim(
+                &self.actor,
+                &host,
+                &session,
+                &self.region,
+                self.owner_hint.clone(),
+            )
+            .await?
+        {
+            Claim::Won(claim) => Ok(claim),
+            Claim::Held => Err(OwnershipHeld.into()),
+        }
+    }
+
+    async fn provision(&self, claim: &ActorClaim) -> Result<(HostLease, u64, Option<JsonText>)> {
+        let node = self.owner_hint.as_ref().and_then(OwnershipHint::node);
+        match self
+            .provisioner
+            .ensure_actor_host(
+                &self.spec,
+                &self.region,
+                &self.actor,
+                claim,
+                node,
+                self.operation.as_ref(),
+            )
+            .await
+        {
+            Ok(ready) => Ok(ready),
+            Err(error) if error.is::<Unassigned>() => {
+                self.release_claim(claim).await;
+                Err(error)
+            }
+            Err(error) if error.is::<AssignmentOutcomeUnknown>() => Err(error),
+            Err(error) if crate::sandbox::assignment::worth_another_sandbox(&error) => {
+                // The sandbox ran nothing and is retired, so the next host need not wait out its lease.
+                self.release_claim(claim).await;
+                Err(error.context(HostFailed))
+            }
+            Err(error) => Err(error.context(HostFailed)),
+        }
+    }
+
+    /// Gives back a claim no host received, leaving the record as its predecessor sealed it.
+    async fn release_claim(&self, claim: &ActorClaim) {
+        let unchanged = crate::ownership::SessionCheckpoint {
+            snapshot: claim.record.base.clone(),
+            progress: claim.progress,
+        };
+        let lease = &claim.record.lease;
+        if let Err(error) = self
+            .ownerships
+            .release(
+                &claim.record.actor,
+                &lease.id,
+                &lease.session_id,
+                Some(unchanged),
+            )
+            .await
+        {
+            warn!(error = %format!("{error:#}"), "unassigned ownership claim left to expire");
+        }
+    }
+
+    fn record_route(&self, lease: &HostLease) {
+        let ownerships = self.ownerships.clone();
+        let (routed, ready) = (self.actor.clone(), lease.clone());
+        tokio::spawn(async move {
+            if let Err(error) = ownerships.record_route(&routed, &ready).await {
+                warn!(error = %format!("{error:#}"), "claimed host route left to its first renewal");
+            }
+        });
+    }
+
+    fn routed(
+        self,
+        lease: HostLease,
+        owner_epoch: u64,
+        initial_reply: Option<JsonText>,
+    ) -> RoutedActor {
+        RoutedActor {
+            initial_reply,
+            host_state: HostState::Cold,
+            host_config_key: self.spec.host_config_key(),
+            placement: ObjectPlacement {
+                object: self.actor.storage_key(),
+                owner: lease.id.clone(),
+                lease,
+                owner_epoch,
+                home_region: self.region,
+                state_version: 0,
+                state_object: None,
+                last_request_id: None,
+            },
+        }
     }
 }
 
