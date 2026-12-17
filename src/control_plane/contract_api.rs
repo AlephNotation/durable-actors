@@ -37,5 +37,9 @@ async fn get_contract(
                 "no public actor contract is published for this deployment",
             )
         })?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(contract)).into_response())
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(contract.served()),
+    )
+        .into_response())
 }

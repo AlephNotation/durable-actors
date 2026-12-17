@@ -322,3 +322,32 @@ fn python_contracts_publish_without_typescript_declarations() -> Result<()> {
     assert_eq!(contract.document(), &document);
     Ok(())
 }
+
+#[tokio::test]
+async fn served_contracts_omit_disconnect_handlers() -> Result<()> {
+    use tower::ServiceExt;
+    let mut document: Value = serde_json::from_str(include_str!(
+        "../../../sdk/tests/fixtures/public-contract.json"
+    ))?;
+    document["actors"][0]["socket"]["handlesDisconnect"] = json!(false);
+    let registry = Arc::new(LocalAdminRegistry::default());
+    registry
+        .register_deployment(&spec(), Some(&PublicActorContract::new(document)?))
+        .await?;
+    let issuer = crate::control_plane::service::tests::test_issuer()?;
+    let admin =
+        crate::control_plane::admin::AdminService::new(Some("api-key".into()), registry, issuer)?;
+    let request = axum::http::Request::get("/v1/projects/default/deployment/contract")
+        .header("authorization", "Bearer api-key")
+        .body(axum::body::Body::empty())?;
+    let response = super::super::contract_api::router(admin)
+        .oneshot(request)
+        .await?;
+    let served: Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        served["contract"]["actors"][0]["socket"].get("handlesDisconnect"),
+        None
+    );
+    Ok(())
+}
