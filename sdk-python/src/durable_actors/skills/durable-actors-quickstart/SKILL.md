@@ -26,6 +26,7 @@ Stand up a minimal Terse Durable Actors project from the user's idea locally. Ke
 - Use docs.useterse.ai if unclear
 - Use https://github.com/TerseAI/Terse-Examples if you want to see what the templates look like before installing them.
 - Mark durable fields with @Persisted; anything else is lost on restart. @Persisted saves on assignment, so reassign arrays and objects (`this.list = [...this.list, x]`) instead of mutating them in place.
+- Always default to Drizzle ORM for database access unless the user asks for something else.
 - Never edit generated/ by hand.
 - Do not rerun init once it has succeeded.
 - Do not put TERSE_API_KEY in client side code like a browser or a CLI installed on a user's computer.
