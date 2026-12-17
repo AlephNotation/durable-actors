@@ -64,6 +64,16 @@ impl PublishedContract {
             .context("actor is not in the published contract")
     }
 
+    /// An actor whose contract predates `handlesDisconnect` counts as handling disconnects.
+    pub(crate) fn handles_disconnect(&self, actor_name: &str) -> bool {
+        self.contract["actors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|actor| actor["actorName"] == actor_name)
+            .is_none_or(|actor| actor["socket"]["handlesDisconnect"] != false)
+    }
+
     pub(crate) fn new(contract: &PublicActorContract) -> Self {
         Self {
             contract_hash: contract.hash().into(),
@@ -328,6 +338,8 @@ struct SocketContract {
     actor_name: String,
     schema: Value,
     emittable: Vec<String>,
+    #[serde(rename = "handlesDisconnect", default)]
+    _handles_disconnect: Option<bool>,
 }
 
 #[derive(Deserialize)]

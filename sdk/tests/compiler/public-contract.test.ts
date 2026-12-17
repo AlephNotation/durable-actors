@@ -25,6 +25,22 @@ test("compute overrides survive compilation and public contract transport", asyn
     assert.equal(transported.actors.find(actor => actor.actorName === "Plain")?.sandbox, undefined)
 })
 
+test("contracts record which actors handle socket disconnects", async t => {
+    const project = await createProject(t)
+    await project.write(`export class Room extends Actor { async onDisconnect() {} }
+        export class Plain extends Actor { async read() { return 1 } }`)
+    const contract = parsePublicContract(
+        JSON.parse(JSON.stringify(new ActorCompiler().compileContract(project.entrypoint)))
+    )
+    assert.deepEqual(
+        contract.actors.map(actor => [actor.actorName, actor.socket.handlesDisconnect]),
+        [
+            ["Plain", false],
+            ["Room", true]
+        ]
+    )
+})
+
 test("deployment schemas list only public RPC methods", async t => {
     const project = await createProject(t)
     await project.write(`export class Room extends Actor {

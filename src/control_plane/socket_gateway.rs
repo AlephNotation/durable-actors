@@ -5,7 +5,7 @@ use super::{
 };
 use crate::request_tracking::HostState;
 use crate::{
-    actor::{ActorKey, ActorSocketEffect, ActorSocketInvocation},
+    actor::{ActorKey, ActorSocketEffect, ActorSocketEvent, ActorSocketInvocation},
     platform_events::{
         PlatformEvents,
         sockets::{ALIVE_INTERVAL, SocketEvent},
@@ -152,6 +152,9 @@ impl SocketGateway {
         home_region: Option<&str>,
         invocation: ActorSocketInvocation,
     ) -> Result<Vec<ActorSocketEffect>> {
+        if !actor_handles(service, &invocation).await? {
+            return Ok(Vec::new());
+        }
         let started = Instant::now();
         let retry_deadline = started + super::CONTROL_PLANE_REQUEST_TIMEOUT;
         let mut host_state = HostState::Warm;
@@ -324,6 +327,21 @@ impl SocketDispatcher for GatewaySocketDispatcher {
             .invocations
             .log_committed_socket_message(&admission.actor, event);
     }
+}
+
+async fn actor_handles(
+    service: &ControlPlaneService,
+    invocation: &ActorSocketInvocation,
+) -> Result<bool> {
+    if !matches!(invocation.event, ActorSocketEvent::Disconnect { .. }) {
+        return Ok(true);
+    }
+    let actor = &invocation.actor;
+    let contract = service
+        .registry
+        .deployment_contract(&actor.project_id)
+        .await?;
+    Ok(contract.is_none_or(|contract| contract.handles_disconnect(&actor.actor_name)))
 }
 
 /// Readers treat a gateway's open connections as ended once these reports stop. Each report
