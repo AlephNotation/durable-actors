@@ -167,7 +167,7 @@
     },
     "packages/observer-ui": {
       "name": "durable-actors-observer",
-      "version": "0.26.0",
+      "version": "0.26.1",
       "dependencies": {
         "@codemirror/autocomplete": "6.20.4",
         "@codemirror/commands": "6.11.1",
@@ -235,7 +235,7 @@
     },
     "sdk": {
       "name": "durable-actors",
-      "version": "0.26.0",
+      "version": "0.26.1",
       "bin": {
         "durable-actors": "bin/durable-actors.js",
       },
