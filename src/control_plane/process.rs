@@ -27,6 +27,7 @@ use crate::{
         modal::ModalConfig,
         pool::claims::PoolClaims,
         secrets::{NoSecrets, SecretResolver, SecretWriter},
+        vers::VersConfig,
     },
 };
 
@@ -162,6 +163,7 @@ pub struct SandboxProviderConfig {
 pub(crate) enum SandboxBackend {
     Gke(GkeConfig),
     Modal(ModalConfig),
+    Vers(VersConfig),
 }
 
 impl ControlPlaneProcessConfig {
@@ -554,6 +556,9 @@ async fn sandbox_provider(
                 connections,
             )
             .await?
+        }
+        SandboxBackend::Vers(vers) => {
+            crate::sandbox::vers::provider(vers.clone(), secrets, connections).await?
         }
     }))
 }
@@ -1268,6 +1273,49 @@ fn sandbox_backend(
                     app_name,
                     regions,
                     timeout: Duration::from_secs(seconds.into()),
+                }),
+                canonical,
+            ))
+        }
+        "vers" => {
+            let api_url = validated_http_url(
+                &required(get, "DURABLE_ACTORS_VERS_URL")?,
+                "DURABLE_ACTORS_VERS_URL",
+            )?;
+            let api_key = get("DURABLE_ACTORS_VERS_API_KEY").filter(|k| !k.is_empty());
+            let regions: BTreeMap<String, String> = match get("DURABLE_ACTORS_VERS_REGIONS") {
+                Some(raw) => {
+                    serde_json::from_str(&raw).context("invalid DURABLE_ACTORS_VERS_REGIONS")?
+                }
+                None => BTreeMap::from([(
+                    get("DURABLE_ACTORS_REGION").unwrap_or_else(|| "north-america-central".into()),
+                    "default".into(),
+                )]),
+            };
+            ensure!(
+                !regions.is_empty(),
+                "at least one vers-vmm placement region is required"
+            );
+            let templates: BTreeMap<String, String> = match get("DURABLE_ACTORS_VERS_TEMPLATES") {
+                Some(raw) if !raw.trim().is_empty() => {
+                    serde_json::from_str(&raw).context("invalid DURABLE_ACTORS_VERS_TEMPLATES")?
+                }
+                _ => BTreeMap::new(),
+            };
+            let canonical = regions.keys().cloned().collect();
+            let seconds = pool_number(get, "DURABLE_ACTORS_VERS_TIMEOUT_SECONDS", 3600, 60, 86400)?;
+            let snapshot_spares = get("DURABLE_ACTORS_VERS_SNAPSHOT_SPARES")
+                .as_deref()
+                .map(|v| !matches!(v, "0" | "false" | "no"))
+                .unwrap_or(true);
+            Ok((
+                SandboxBackend::Vers(VersConfig {
+                    api_url,
+                    api_key,
+                    regions,
+                    templates,
+                    timeout: Duration::from_secs(seconds.into()),
+                    snapshot_spares,
                 }),
                 canonical,
             ))

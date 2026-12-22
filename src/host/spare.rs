@@ -1,4 +1,12 @@
-use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use tokio::net::TcpListener;
@@ -39,15 +47,23 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
         std::env::var("DURABLE_ACTORS_SPARE_BIND").unwrap_or_else(|_| "0.0.0.0:7102".into());
     let control = TcpListener::bind(control_bind).await?;
     let (send, receive) = tokio::sync::oneshot::channel();
+    let ready_flag = Arc::new(AtomicBool::new(false));
     let stop = tokio_util::sync::CancellationToken::new();
     let stop_guard = stop.clone().drop_guard();
+    let router_ready = ready_flag.clone();
     let mut server = tokio::spawn(async move {
-        axum::serve(control, super::assignment::router(token, send))
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
+        axum::serve(
+            control,
+            super::assignment::router_with_ready(token, router_ready, send),
+        )
+        .with_graceful_shutdown(stop.cancelled_owned())
+        .await
     });
     let ready = std::env::var("DURABLE_ACTORS_SPARE_READY_FILE")
         .unwrap_or_else(|_| "/tmp/durable-actors-spare-ready".into());
+    let skip_prewarm = std::env::var("DURABLE_ACTORS_SPARE_SKIP_PREWARM")
+        .as_deref()
+        .is_ok_and(|v| matches!(v, "1" | "true" | "yes"));
     let bind = std::env::var("DURABLE_ACTORS_HOST_BIND").unwrap_or_else(|_| "0.0.0.0:7101".into());
     let listener = TcpListener::bind(bind).await?;
     let mut ipc = ActorExecutorListener::bind(&socket).await?;
@@ -60,25 +76,42 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
                 async { tokio::time::timeout(Duration::from_secs(30), ipc.accept_warm()).await? },
                 async {
                     let storage = WarmStorage::new().await?;
-                    storage.preconnect().await;
+                    if !skip_prewarm {
+                        storage.preconnect().await;
+                    }
                     anyhow::Ok(storage)
                 },
             )
         },
-        prewarm_control_plane(std::env::var("DURABLE_ACTORS_CONTROL_PLANE_URL").ok()),
+        async {
+            if skip_prewarm {
+                Ok(None)
+            } else {
+                prewarm_control_plane(std::env::var("DURABLE_ACTORS_CONTROL_PLANE_URL").ok())
+                    .await
+                    .map(Some)
+            }
+        },
         crate::node_cache::NodeCacheConnection::warm_from_env(),
     );
     let (executor, storage) = warmed?;
-    let control_plane = Some(control_plane?);
+    let control_plane = control_plane?;
     let node_cache = node_cache?;
     tokio::fs::write(&ready, b"ready\n").await?;
+    ready_flag.store(true, Ordering::Release);
     tokio::pin!(shutdown);
     let assigned = tokio::select! {
         value = receive => value?,
         result = &mut server => anyhow::bail!("spare assignment server stopped: {result:?}"),
         status = javascript.wait() => anyhow::bail!("generic actor executor exited: {}", status?),
         () = &mut shutdown => return Ok(()),
-        () = storage.keep_warm() => unreachable!("storage warmup stopped"),
+        () = async {
+            if skip_prewarm {
+                std::future::pending::<()>().await;
+            } else {
+                storage.keep_warm().await;
+            }
+        } => unreachable!("storage warmup stopped"),
         () = async {
             match &node_cache {
                 Some(cache) => cache.keep_warm().await,
@@ -86,7 +119,8 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
             }
         } => unreachable!("node cache warmup stopped"),
     };
-    tokio::fs::remove_file(&ready).await?;
+    reseed_guest_entropy(&assigned.environment);
+    let _ = tokio::fs::remove_file(&ready).await;
     let timings = HostStartupTimings::start();
     let result = match assigned_config(&assigned.environment, runtime) {
         Ok(config) => {
@@ -114,6 +148,26 @@ pub async fn serve_spare(shutdown: impl Future<Output = ()> + Send + 'static) ->
     drop(stop_guard);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     result
+}
+
+/// Mix fresh per-assignment host identifiers into `/dev/urandom` so micro-VMs cloned from
+/// a shared warm RAM snapshot never emit identical `getrandom()` sequences.
+fn reseed_guest_entropy(environment: &std::collections::HashMap<String, String>) {
+    use aws_lc_rs::digest::{Context, SHA256};
+    let mut ctx = Context::new(&SHA256);
+    for key in [
+        "DURABLE_ACTORS_SESSION_ID",
+        "DURABLE_ACTORS_HOST_ID",
+        "DURABLE_ACTORS_HOST_TOKEN",
+    ] {
+        if let Some(val) = environment.get(key) {
+            ctx.update(val.as_bytes());
+        }
+    }
+    let digest = ctx.finish();
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open("/dev/urandom") {
+        let _ = std::io::Write::write_all(&mut file, digest.as_ref());
+    }
 }
 
 async fn prewarm_control_plane(url: Option<String>) -> Result<WarmControlPlane> {

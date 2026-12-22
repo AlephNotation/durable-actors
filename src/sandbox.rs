@@ -16,6 +16,7 @@ pub(crate) mod modal;
 pub(crate) mod pool;
 mod remote;
 pub(crate) mod secrets;
+pub(crate) mod vers;
 
 pub(crate) use local::LocalSandboxProvider;
 

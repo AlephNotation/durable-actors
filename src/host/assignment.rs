@@ -1,4 +1,10 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{
     Json, Router,
@@ -54,18 +60,38 @@ enum AssignmentInput {
 
 struct AssignmentState {
     authorization: String,
+    ready: Arc<AtomicBool>,
     pending: Mutex<Option<oneshot::Sender<Assignment>>>,
 }
 
+#[cfg(test)]
 pub(super) fn router(token: String, pending: oneshot::Sender<Assignment>) -> Router {
+    router_with_ready(token, Arc::new(AtomicBool::new(true)), pending)
+}
+
+pub(super) fn router_with_ready(
+    token: String,
+    ready: Arc<AtomicBool>,
+    pending: oneshot::Sender<Assignment>,
+) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(readyz))
         .route("/assign", post(assign))
         .layer(DefaultBodyLimit::disable())
         .with_state(Arc::new(AssignmentState {
             authorization: format!("Bearer {token}"),
+            ready,
             pending: Mutex::new(Some(pending)),
         }))
+}
+
+async fn readyz(State(state): State<Arc<AssignmentState>>) -> StatusCode {
+    if state.ready.load(Ordering::Acquire) {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 
 async fn assign(
