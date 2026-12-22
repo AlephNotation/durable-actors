@@ -44,7 +44,7 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tonic = { version = "0.14", features = ["tls-aws-lc", "tls-webpki-roots"] }
 tonic-prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "hickory-dns", "stream"] }
-hickory-resolver = "0.26"
+hickory-resolver = "0.26.4"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
